@@ -29,6 +29,7 @@ from . import presets as presets_mod
 from .config import (STALL_DEFAULT, Config, apply_models_file, load_secrets, render_models_toml, save_secrets, save_settings)
 from . import globalmem
 from . import report as reports
+from . import resources as res_mod
 from . import search as web_search
 
 PAGE = Path(__file__).with_name("admin.html")
@@ -653,6 +654,14 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
         if not allowed(request):
             return denied()
         return {"history": app.state.resources.history(user, project)}
+
+    @app.get("/admin/api/resources/{project}/zip")
+    async def resource_zip(project: str, request: Request, user: str, revision: int | None = None, path: str | None = None):
+        if not allowed(request):
+            return denied()
+        filename, data = app.state.resources.export_zip(user, project, path=path, revision=revision)
+        return Response(content=data, media_type="application/zip",
+                        headers={"Content-Disposition": res_mod.zip_disposition(filename), "Cache-Control": "no-store"})
 
     @app.post("/admin/api/resources/{project}")
     async def resource_edit(project: str, request: Request, user: str, base: int, operation: str):

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { test, after } from "node:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const temp = mkdtempSync(join(tmpdir(), "ferry-resources-"));
 process.env.FERRY_HOME = join(temp, "home");
 const {
 	GLOBAL_PROJECT_NAME, applyPull, builtinSkillNames, collectResource, createResourceClient, createResources,
-	discoverResources, extractSkillOnboarding, parseSyncArgs, recoverPull, resourcePath, selectResource, summarizeSkillFiles, textDiff,
+	discoverResources, extractSkillOnboarding, mergeSkill3, mergeText3, parseSyncArgs, recoverPull, resourcePath,
+	selectResource, summarizeSkillFiles, textDiff,
 } = await import("../lib/resources.mjs");
 after(() => rmSync(temp, { recursive: true, force: true }));
 function project(name) { const root = join(temp, name); mkdirSync(root, { recursive: true }); return root; }
@@ -368,4 +369,200 @@ test("first-install onboarding hint fires only before local.md exists and built-
 		const issues = validateSkillDir(new URL(name, builtinsRoot).pathname);
 		assert.deepEqual(issues.filter((i) => i.level === "FAIL"), [], `built-in skill ${name} failed validation: ${JSON.stringify(issues)}`);
 	}
+});
+
+test("mergeText3 preserves non-overlapping edits in different sections and marks overlapping conflicts", () => {
+	const base = "# Title\n\n## Section 1\nalpha\nbeta\n\n## Section 2\ngamma\ndelta\n";
+	const local = "# Title\n\n## Section 1\nalpha-local\nbeta\n\n## Section 2\ngamma\ndelta\n";
+	const remote = "# Title\n\n## Section 1\nalpha\nbeta\n\n## Section 2\ngamma\ndelta-remote\n";
+	const clean = mergeText3(base, local, remote);
+	assert.equal(clean.clean, true);
+	assert.equal(clean.conflicts, 0);
+	assert.match(clean.text, /alpha-local/);
+	assert.match(clean.text, /delta-remote/);
+
+	// Overlapping edit to the same line produces Git conflict markers.
+	const remoteClash = "# Title\n\n## Section 1\nalpha-remote\nbeta\n\n## Section 2\ngamma\ndelta\n";
+	const clash = mergeText3(base, local, remoteClash);
+	assert.equal(clash.clean, false);
+	assert.equal(clash.conflicts, 1);
+	assert.match(clash.text, /<<<<<<< 本机\nalpha-local\n=======\nalpha-remote\n>>>>>>> 服务端/);
+
+	// Identical edit on both sides merges cleanly with zero conflicts.
+	const same = mergeText3(base, local, local);
+	assert.equal(same.clean, true);
+	assert.equal(same.text, local);
+});
+
+test("mergeSkill3 auto-merges different files and non-overlapping text edits, and detects binary conflicts", async () => {
+	const baseRoot = project("m3-base"), localRoot = project("m3-local"), remoteRoot = project("m3-remote");
+	const baseMd = "---\nname: demo\ndescription: d\n---\n# Part 1\nA\n\n# Part 2\nB\n";
+	const setup = (r, md, extra = {}) => {
+		file(r, ".ferry/skills/demo/SKILL.md", md);
+		file(r, ".ferry/skills/demo/assets/logo.bin", extra.bin ?? Buffer.from([0, 1, 2, 3]));
+		for (const [k, v] of Object.entries(extra.files ?? {})) file(r, `.ferry/skills/demo/${k}`, v);
+		return collectResource(r, ".ferry/skills/demo").resource;
+	};
+	const base = setup(baseRoot, baseMd);
+	const local = setup(localRoot, baseMd.replace("A\n", "A-local\n"), { files: { "scripts/local.py": "print(1)\n" } });
+	const remote = setup(remoteRoot, baseMd.replace("B\n", "B-remote\n"), { files: { "references/remote.md": "doc\n" } });
+	const blobs = new Map([...base.files, ...remote.files].map((f) => [f.sha256, Buffer.from(f.data, "base64")]));
+
+	const res = await mergeSkill3(base, local, remote, {
+		readLocal: async (f) => Buffer.from(f.data, "base64"),
+		fetchRemoteBlob: async (sha) => blobs.get(sha) ?? null,
+	});
+	assert.equal(res.conflicts.length, 0);
+	assert.deepEqual(res.keepLocal, [".ferry/skills/demo/scripts/local.py"]);
+	assert.deepEqual(res.takeRemote, [".ferry/skills/demo/references/remote.md"]);
+	assert.equal(res.autoMerged.length, 1);
+	const mergedMd = Buffer.from(res.resource.files.find((f) => f.path.endsWith("SKILL.md")).data, "base64").toString("utf8");
+	assert.match(mergedMd, /A-local/);
+	assert.match(mergedMd, /B-remote/);
+
+	// Binary file changed on both sides reports a binary conflict.
+	const localBin = setup(project("m3-bin-l"), baseMd, { bin: Buffer.from([0, 9, 9, 9]) });
+	const remoteBin = setup(project("m3-bin-r"), baseMd, { bin: Buffer.from([0, 8, 8, 8]) });
+	const binBlobs = new Map([...base.files, ...remoteBin.files].map((f) => [f.sha256, Buffer.from(f.data, "base64")]));
+	const binRes = await mergeSkill3(base, localBin, remoteBin, {
+		readLocal: async (f) => Buffer.from(f.data, "base64"),
+		fetchRemoteBlob: async (sha) => binBlobs.get(sha) ?? null,
+	});
+	assert.equal(binRes.conflicts.length, 1);
+	assert.equal(binRes.conflicts[0].kind, "binary");
+});
+
+test("incremental upload skips server-known blobs, clean 3-way merge syncs both ways, conflict markers work, and /sync web returns link", async () => {
+	const proj = project("m3-e2e");
+	rmSync(join(process.env.FERRY_HOME, "skills"), { recursive: true, force: true });
+	const baseMd = "---\nname: deck\ndescription: Deck\n---\n## Rules\nR1\n\n## Layout\nL1\n";
+	file(process.env.FERRY_HOME, "skills/deck/SKILL.md", baseMd);
+	file(process.env.FERRY_HOME, "skills/deck/templates/big.bin", Buffer.alloc(64 * 1024, 0x55));
+
+	let head = 0;
+	const store = new Map();
+	const blobStore = new Map();
+	let lastCommitPayload = null;
+	const notices = [];
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (url, opts = {}) => {
+		const u = new URL(url);
+		if (u.pathname.endsWith("/projects") && (!opts.method || opts.method === "GET")) {
+			return json({ projects: [{ id: "g1", name: GLOBAL_PROJECT_NAME }] });
+		}
+		if (u.pathname.endsWith("/have")) {
+			const { shas } = JSON.parse(opts.body);
+			return json({ have: shas.filter((s) => blobStore.has(s)) });
+		}
+		if (u.pathname.endsWith("/blobs")) {
+			const body = JSON.parse(opts.body);
+			if (body.shas) {
+				const out = {};
+				for (const s of body.shas) out[s] = blobStore.get(s);
+				return json({ blobs: out });
+			}
+			const raw = Buffer.from(blobStore.get(body.sha), "base64");
+			return json({ sha: body.sha, total: raw.length, offset: body.offset, data: raw.subarray(body.offset, body.offset + body.limit).toString("base64") });
+		}
+		if (u.pathname.endsWith("/web-link")) {
+			return json({ path: "/m/skills/tok123", url: "https://ferry.test/m/skills/tok123", expires_in: 1800 });
+		}
+		if (u.pathname.endsWith("/commit")) {
+			const change = JSON.parse(opts.body);
+			lastCommitPayload = change;
+			for (const r of change.put ?? []) {
+				const resolvedFiles = r.files.map((f) => {
+					if (typeof f.data === "string") blobStore.set(f.sha256, f.data);
+					return { ...f, data: f.data ?? blobStore.get(f.sha256) };
+				});
+				store.set(r.path, { ...r, files: resolvedFiles });
+			}
+			return json({ ok: true, revision: ++head });
+		}
+		const list = [...store.values()].map((r) => ({ ...r, files: r.files.map(({ data: _d, ...meta }) => meta) }));
+		return json({ id: "g1", name: GLOBAL_PROJECT_NAME, revision: head, resources: list });
+	};
+	try {
+		const commands = {};
+		createResources({ server: "https://ferry.test", token: "tok" })({
+			registerCommand: (n, def) => { commands[n] = def; },
+			registerTool: () => {},
+			sendMessage: () => {},
+		});
+		let pickOverride = null;
+		const makeCtx = () => ({
+			cwd: proj, hasUI: true, reload: async () => {},
+			ui: {
+				select: async (title, options) => {
+					if (title.startsWith("Skill 文件已更新")) return "取消";
+					if (pickOverride) { const p = pickOverride; pickOverride = null; return options.find((o) => o.includes(p)) ?? options[0]; }
+					return options[0];
+				},
+				editor: async () => {},
+				notify: (m) => notices.push(m),
+			},
+		});
+
+		// 1. Initial upload establishes baseline (and stores big.bin in blobStore).
+		await commands.sync.handler("upload deck -g", makeCtx());
+		assert.equal(head, 1);
+		assert.equal(typeof lastCommitPayload.put[0].files.find((f) => f.path.endsWith("big.bin")).data, "string");
+
+		// 2. Diverge: remote edits Layout + adds remote.md; local edits Rules + adds local.py.
+		const srv = store.get(".ferry/skills/deck");
+		const remoteMdBuf = Buffer.from(baseMd.replace("L1\n", "L2-from-mac\n"), "utf8");
+		const remoteExtraBuf = Buffer.from("from mac\n", "utf8");
+		const remProject = project("m3-e2e-rem");
+		file(remProject, ".ferry/skills/deck/SKILL.md", remoteMdBuf);
+		file(remProject, ".ferry/skills/deck/templates/big.bin", Buffer.alloc(64 * 1024, 0x55));
+		file(remProject, ".ferry/skills/deck/references/from-mac.md", remoteExtraBuf);
+		const remRes = collectResource(remProject, ".ferry/skills/deck").resource;
+		for (const f of remRes.files) blobStore.set(f.sha256, f.data);
+		store.set(".ferry/skills/deck", remRes);
+		head++;
+
+		file(process.env.FERRY_HOME, "skills/deck/SKILL.md", baseMd.replace("R1\n", "R2-from-pc\n"));
+		file(process.env.FERRY_HOME, "skills/deck/scripts/from-pc.py", "print('pc')\n");
+
+		// 3. /sync upload auto-merges both sides & omits unchanged 64 KB big.bin data!
+		pickOverride = "合并并双向同步";
+		await commands.sync.handler("upload deck -g", makeCtx());
+		assert.equal(head, 3);
+		const bigInCommit = lastCommitPayload.put[0].files.find((f) => f.path.endsWith("big.bin"));
+		assert.equal(bigInCommit.data, undefined, "unchanged big.bin must not be re-uploaded");
+		const finalLocalMd = readFileSync(join(process.env.FERRY_HOME, "skills/deck/SKILL.md"), "utf8");
+		assert.match(finalLocalMd, /R2-from-pc/);
+		assert.match(finalLocalMd, /L2-from-mac/);
+		assert.equal(readFileSync(join(process.env.FERRY_HOME, "skills/deck/references/from-mac.md"), "utf8"), "from mac\n");
+		assert.equal(readFileSync(join(process.env.FERRY_HOME, "skills/deck/scripts/from-pc.py"), "utf8"), "print('pc')\n");
+
+		// Verify incremental backup did NOT embed unchanged 64 KB big.bin!
+		const syncDirs = readdirSync(join(process.env.FERRY_HOME, "resource-sync"));
+		const bdir = join(process.env.FERRY_HOME, "resource-sync", syncDirs[0], "backups");
+		const latestBackup = readdirSync(bdir).sort().at(-1);
+		const backupJson = JSON.parse(readFileSync(join(bdir, latestBackup), "utf8"));
+		assert.ok(!backupJson.after.some((f) => f.path.endsWith("big.bin")), "unchanged big.bin must not be rewritten/backed up");
+
+		// 4. Overlapping same-line conflict -> write conflict markers locally without pushing broken markers to server!
+		const remClashProj = project("m3-e2e-clash");
+		file(remClashProj, ".ferry/skills/deck/SKILL.md", finalLocalMd.replace("R2-from-pc", "R3-server"));
+		file(remClashProj, ".ferry/skills/deck/templates/big.bin", Buffer.alloc(64 * 1024, 0x55));
+		file(remClashProj, ".ferry/skills/deck/references/from-mac.md", remoteExtraBuf);
+		file(remClashProj, ".ferry/skills/deck/scripts/from-pc.py", "print('pc')\n");
+		const remClash = collectResource(remClashProj, ".ferry/skills/deck").resource;
+		for (const f of remClash.files) blobStore.set(f.sha256, f.data);
+		store.set(".ferry/skills/deck", remClash);
+		head++;
+
+		file(process.env.FERRY_HOME, "skills/deck/SKILL.md", finalLocalMd.replace("R2-from-pc", "R3-local"));
+		pickOverride = "写入冲突标记";
+		await commands.sync.handler("install deck -g", makeCtx());
+		assert.equal(head, 4); // server untouched!
+		const marked = readFileSync(join(process.env.FERRY_HOME, "skills/deck/SKILL.md"), "utf8");
+		assert.match(marked, /<<<<<<< 本机[\s\S]*R3-local[\s\S]*=======[\s\S]*R3-server[\s\S]*>>>>>>> 服务端/);
+
+		// 5. /sync web returns signed browser ZIP download URL.
+		await commands.sync.handler("web", makeCtx());
+		assert.match(notices.at(-1), /https:\/\/ferry\.test\/m\/skills\/tok123/);
+	} finally { globalThis.fetch = originalFetch; }
 });

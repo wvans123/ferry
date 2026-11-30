@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { FerryMultiSelectDialog, FerrySelectDialog, multiSelectDialog, patchUISelect, selectDialog } from "../lib/dialog.mjs";
+import { FerryMultiSelectDialog, FerryProgressDialog, FerrySelectDialog, multiSelectDialog, patchUISelect, runWithProgress, selectDialog } from "../lib/dialog.mjs";
 
 const plain = (lines) => lines.map((l) => stripTerminalSequences(l.replaceAll(CURSOR_MARKER, ""))).join("\n");
 
@@ -133,4 +133,39 @@ test("FerryMultiSelectDialog supports picking arbitrary specific skills with Spa
 	// Fallback mode when ui.custom is absent still supports single or allLabel selection.
 	const mockUI = { select: async (_t, opts) => opts[2] };
 	assert.deepEqual(await multiSelectDialog(mockUI, "pick", labels, { allIndices: [0, 1], allLabel: "All" }), [1]);
+});
+
+test("FerryProgressDialog renders visual progress bar, absorbs mouse events, and aborts cleanly on Esc", async () => {
+	let aborted = false;
+	const dlg = new FerryProgressDialog("正在下载差异文件...", {
+		tui: { requestRender: () => {} },
+		onCancel: () => { aborted = true; },
+	});
+	dlg.update({ current: 60, total: 100, detail: "hw-ppt · 10.2 / 17.0 MB", note: "已跳过本机已有 58 个文件" });
+	const out = plain(dlg.render(80));
+	assert.match(out, /60%/);
+	assert.match(out, /\[█+░+\]/);
+	assert.match(out, /跳过本机已有 58 个文件/);
+	// Mouse wheel/clicks are absorbed silently so SGR sequences never leak into the prompt editor.
+	assert.deepEqual(dlg.handleMouse({ type: "wheel", wheelDelta: 1, y: 2 }), { handled: true, render: false });
+	dlg.handleInput("a");
+	assert.equal(aborted, false);
+	dlg.handleInput("\x1b");
+	assert.equal(aborted, true);
+	dlg.dispose();
+
+	// runWithProgress wires ui.custom and cleans up overlay on completion.
+	let active = null, closed = false;
+	const ui = {
+		custom: (factory) => new Promise((resolve) => {
+			active = factory({ requestRender: () => {} }, null, null, (v) => { closed = true; resolve(v); });
+		}),
+	};
+	const val = await runWithProgress(ui, "同步中", async ({ update }) => {
+		update({ current: 1, total: 2, detail: "1/2" });
+		return "done";
+	});
+	assert.equal(val, "done");
+	assert.ok(active instanceof FerryProgressDialog);
+	assert.equal(closed, true);
 });

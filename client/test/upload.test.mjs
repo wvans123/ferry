@@ -224,3 +224,34 @@ test("a subagent that keeps failing says what was left; a login error is not ret
 	assert.match(await promptWithRecovery(t, "x", { sleep: async () => {} }), /token rejected/);
 	assert.equal(t.prompts.length, 1);
 });
+
+test("concurrent multi-part upload probes part 0, fans out remaining parts, reports progress, and falls back on 403", async () => {
+	const received = new Map();
+	let maxInFlight = 0, inFlight = 0;
+	const state = { chunk: 32 * KB };
+	const up = createUploader(state, {
+		sleep: async () => {},
+		post: async (path, body) => {
+			if (path.includes("/upload/")) {
+				inFlight++;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((r) => setTimeout(r, 8));
+				inFlight--;
+				const seq = Number(path.split("/").at(-1));
+				received.set(seq, Buffer.from(body));
+				return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+			}
+			return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+		},
+	});
+	const payload = Buffer.alloc(160 * KB, 0x41);
+	const progress = [];
+	const res = await up.commit(payload, new URLSearchParams({ project: "p" }), undefined, undefined, {
+		concurrency: 4,
+		onProgress: (p) => progress.push(p),
+	});
+	assert.equal(res.status, 200);
+	assert.equal(received.size, 5);
+	assert.ok(maxInFlight >= 2, `expected concurrent parts, saw maxInFlight=${maxInFlight}`);
+	assert.equal(progress.at(-1).sentBytes, payload.length);
+});

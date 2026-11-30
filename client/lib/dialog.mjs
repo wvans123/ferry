@@ -533,6 +533,150 @@ export function patchUISelect(ui) {
 	return ui;
 }
 
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+export class FerryProgressDialog {
+	constructor(title, { tui, theme, keybindings, onCancel } = {}) {
+		this.title = String(title ?? "正在同步...");
+		this.current = 0;
+		this.total = 0;
+		this.detail = "";
+		this.note = "";
+		this.cancelling = false;
+		this.tui = tui;
+		this.theme = theme;
+		this.keybindings = keybindings;
+		this.onCancel = onCancel;
+		this.frame = 0;
+		this.timer = setInterval(() => {
+			this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
+			this.tui?.requestRender?.();
+		}, 120);
+		this.timer.unref?.();
+	}
+
+	fg(color, text) {
+		return this.theme?.fg ? this.theme.fg(color, text) : text;
+	}
+
+	bold(text) {
+		return this.theme?.bold ? this.theme.bold(text) : text;
+	}
+
+	update(patch = {}) {
+		if (patch.title !== undefined) this.title = String(patch.title);
+		if (patch.current !== undefined) this.current = Number(patch.current) || 0;
+		if (patch.total !== undefined) this.total = Number(patch.total) || 0;
+		if (patch.detail !== undefined) this.detail = String(patch.detail);
+		if (patch.note !== undefined) this.note = String(patch.note);
+		this.tui?.requestRender?.();
+	}
+
+	render(width) {
+		const safeWidth = Math.max(16, Math.floor(width));
+		const fit = (raw) => {
+			const clean = replaceControlCharacters(String(raw ?? ""));
+			return visibleWidth(clean) > safeWidth ? truncateToWidth(clean, safeWidth, "…") : clean;
+		};
+		const lines = [fit(this.fg("border", "─".repeat(safeWidth)))];
+		const spin = SPINNER_FRAMES[this.frame];
+		lines.push(fit(` ${this.fg("accent", spin)} ${this.fg("accent", this.bold(this.title))}`));
+		if (this.total > 0) {
+			const pct = Math.max(0, Math.min(100, Math.round((this.current / this.total) * 100)));
+			const barWidth = Math.max(10, Math.min(24, safeWidth - 28));
+			const filled = Math.round((pct / 100) * barWidth);
+			const bar = `[${"█".repeat(filled)}${"░".repeat(barWidth - filled)}] ${String(pct).padStart(3, " ")}%`;
+			const right = this.detail ? `  ·  ${this.detail}` : "";
+			lines.push(fit(` ${this.fg("text", bar + right)}`));
+		} else if (this.detail) {
+			lines.push(fit(` ${this.fg("text", this.detail)}`));
+		}
+		if (this.note) {
+			lines.push(fit(` ${this.fg("muted", this.note)}`));
+		}
+		lines.push(fit(` ${this.fg("muted", this.cancelling ? "正在取消..." : "Esc 取消")}`));
+		lines.push(fit(this.fg("border", "─".repeat(safeWidth))));
+		return lines;
+	}
+
+	handleMouse() {
+		// Absorb mouse clicks/wheel during sync so SGR sequences never leak into the command line.
+		return { handled: true, render: false };
+	}
+
+	handleInput(data) {
+		const kb = this.keybindings;
+		if (kb?.matches?.(data, "tui.select.cancel") || matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			if (!this.cancelling) {
+				this.cancelling = true;
+				this.onCancel?.();
+				this.tui?.requestRender?.();
+			}
+		}
+		// Absorb all other input while progress overlay is active.
+	}
+
+	invalidate() {}
+
+	dispose() {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = null;
+		}
+	}
+}
+
+/** Run async `work({ update, signal })` behind a viewport-fitted progress overlay that blocks stray mouse/key input. */
+export async function runWithProgress(ui, title, work, { signal } = {}) {
+	const ac = new AbortController();
+	const onExtAbort = () => ac.abort(signal?.reason ?? new Error("已取消同步"));
+	if (signal?.aborted) onExtAbort();
+	else signal?.addEventListener("abort", onExtAbort, { once: true });
+
+	if (typeof ui?.custom !== "function") {
+		try {
+			return await work({ update: () => {}, signal: ac.signal });
+		} finally {
+			signal?.removeEventListener("abort", onExtAbort);
+		}
+	}
+
+	let dialog = null;
+	let closeOverlay = null;
+	let finished = false;
+	const pendingPatches = [];
+	const update = (patch) => {
+		if (dialog) dialog.update(patch);
+		else pendingPatches.push(patch);
+	};
+
+	const overlayPromise = ui.custom((tui, theme, keybindings, done) => {
+		closeOverlay = () => {
+			dialog?.dispose();
+			done(undefined);
+		};
+		dialog = new FerryProgressDialog(title, {
+			tui,
+			theme,
+			keybindings,
+			onCancel: () => ac.abort(new Error("已取消同步")),
+		});
+		for (const p of pendingPatches.splice(0)) dialog.update(p);
+		if (finished) queueMicrotask(() => closeOverlay?.());
+		return dialog;
+	}).catch(() => {});
+
+	try {
+		return await work({ update, signal: ac.signal });
+	} finally {
+		finished = true;
+		signal?.removeEventListener("abort", onExtAbort);
+		dialog?.dispose();
+		closeOverlay?.();
+		await overlayPromise;
+	}
+}
+
 export function createDialogs() {
 	return (pi) => {
 		pi.on("session_start", (_e, ctx) => {

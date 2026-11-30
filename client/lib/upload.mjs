@@ -89,10 +89,10 @@ export function createUploader(state, deps, paths = {}) {
 	 * short wait), in smaller parts when it was a gateway's 403. The last stopped answer is returned for the caller to look
 	 * at (the gateway's confirmation page, an error to show); a network error that stays throws an Error with the reason.
 	 */
-	async function commit(bytes, q, signal, imagesOf) {
+	async function commit(bytes, q, signal, imagesOf, opts = {}) {
 		const before = state.chunk;
 		try {
-			return await send(bytes, q, signal, imagesOf);
+			return await send(bytes, q, signal, imagesOf, opts);
 		} finally {
 			if (state.chunk < before && !said) { // once, with the size it ended at
 				said = true;
@@ -101,7 +101,7 @@ export function createUploader(state, deps, paths = {}) {
 		}
 	}
 
-	async function send(bytes, q, signal, imagesOf = () => ({ count: 0, bytes: 0 })) {
+	async function sendSequential(bytes, q, signal, imagesOf, onProgress) {
 		const total = bytes.length;
 		let upload = null;
 		let seq = 0;
@@ -132,10 +132,15 @@ export function createUploader(state, deps, paths = {}) {
 				...(direct || !finishing ? { images: stats() } : {}) };
 			const r = await attempt(path, body, signal, extra);
 			if (r.res && !recoverableAnswer(r.res)) {
-				if (!r.res.ok || direct || finishing) return r.res;
+				if (!r.res.ok || direct || finishing) {
+					if (r.res.ok) onProgress?.({ sentBytes: total, totalBytes: total, doneParts: Math.max(1, seq), totalParts: Math.max(1, seq) });
+					return r.res;
+				}
 				offset += body.length;
 				seq++;
 				tries = 0;
+				const estTotalParts = seq + Math.ceil(Math.max(0, total - offset) / state.chunk);
+				onProgress?.({ sentBytes: offset, totalBytes: total, doneParts: seq, totalParts: Math.max(seq, estTotalParts) });
 				continue;
 			}
 			// stopped on the way
@@ -152,6 +157,110 @@ export function createUploader(state, deps, paths = {}) {
 				}
 			}
 			await sleep(500 * 2 ** (tries - 1));
+		}
+	}
+
+	async function send(bytes, q, signal, imagesOf = () => ({ count: 0, bytes: 0 }), opts = {}) {
+		const concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 1)));
+		const onProgress = opts.onProgress;
+		const total = bytes.length;
+		if (concurrency <= 1 || total <= state.chunk) {
+			return sendSequential(bytes, q, signal, imagesOf, onProgress);
+		}
+		// Probe part 0 sequentially so state.chunk adapts to any gateway size cap before fanning out.
+		const upload = randomUUID();
+		let tries = 0;
+		let part0Len = 0;
+		for (;;) {
+			const body = bytes.subarray(0, state.chunk);
+			const r = await attempt(`${uploadPath}/${upload}/0`, body, signal, { part: "1", total, chunk: state.chunk, tries });
+			if (r.res && !recoverableAnswer(r.res)) {
+				if (!r.res.ok) return r.res;
+				part0Len = body.length;
+				break;
+			}
+			const confirm = r.res && deps.gatewayConfirm?.(r.res, r.text);
+			if (confirm || tries >= MAX_TRIES) {
+				if (r.res) return r.res;
+				throw new Error(`could not reach the Ferry server (${r.error?.cause?.code ?? r.error?.message}) after ${tries + 1} tries`);
+			}
+			tries++;
+			if ((r.res?.status === 403 || r.res?.status === 413 || (r.error && body.length >= 64 * 1024)) && body.length > MIN_CHUNK) {
+				const to = shrunk(state.chunk, body.length);
+				if (to < state.chunk) state.chunk = to;
+			}
+			await sleep(500 * 2 ** (tries - 1));
+		}
+
+		const partSize = state.chunk;
+		const slices = [];
+		for (let off = part0Len, seq = 1; off < total; off += partSize, seq++) {
+			slices.push({ seq, body: bytes.subarray(off, Math.min(total, off + partSize)) });
+		}
+		const totalParts = 1 + slices.length;
+		let sentBytes = part0Len;
+		let doneParts = 1;
+		onProgress?.({ sentBytes, totalBytes: total, doneParts, totalParts });
+
+		let cursor = 0;
+		let needFallback = false;
+		let fatalRes = null;
+		let fatalErr = null;
+		const worker = async () => {
+			while (!needFallback && !fatalRes && !fatalErr) {
+				const idx = cursor++;
+				if (idx >= slices.length) return;
+				const { seq, body } = slices[idx];
+				let pTries = 0;
+				for (;;) {
+					if (needFallback || fatalRes || fatalErr) return;
+					const r = await attempt(`${uploadPath}/${upload}/${seq}`, body, signal, { part: `${seq + 1}`, total, chunk: partSize, tries: pTries });
+					if (r.res && !recoverableAnswer(r.res)) {
+						if (!r.res.ok) { fatalRes = r.res; return; }
+						sentBytes += body.length;
+						doneParts += 1;
+						onProgress?.({ sentBytes, totalBytes: total, doneParts, totalParts });
+						break;
+					}
+					const confirm = r.res && deps.gatewayConfirm?.(r.res, r.text);
+					if (confirm) { fatalRes = r.res; return; }
+					if ((r.res?.status === 403 || r.res?.status === 413) && body.length > MIN_CHUNK) {
+						const to = shrunk(state.chunk, body.length);
+						if (to < state.chunk) state.chunk = to;
+						needFallback = true;
+						return;
+					}
+					if (pTries >= MAX_TRIES) {
+						if (r.res) fatalRes = r.res;
+						else fatalErr = new Error(`could not reach the Ferry server (${r.error?.cause?.code ?? r.error?.message}) after ${pTries + 1} tries`);
+						return;
+					}
+					pTries++;
+					await sleep(500 * 2 ** (pTries - 1));
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, slices.length)) }, () => worker()));
+		if (needFallback) return sendSequential(bytes, q, signal, imagesOf, onProgress);
+		if (fatalErr) throw fatalErr;
+		if (fatalRes) return fatalRes;
+
+		// Finalize multipart commit.
+		const f = new URLSearchParams(q);
+		f.set("upload", upload);
+		f.set("parts", String(totalParts));
+		const finishPath = `${commitPath}?${f}`;
+		let fTries = 0;
+		for (;;) {
+			const r = await attempt(finishPath, Buffer.alloc(0), signal, { part: "commit", total, chunk: partSize, tries: fTries });
+			if (r.res && !recoverableAnswer(r.res)) return r.res;
+			const confirm = r.res && deps.gatewayConfirm?.(r.res, r.text);
+			if (confirm || fTries >= MAX_TRIES) {
+				if (r.res) return r.res;
+				throw new Error(`could not reach the Ferry server (${r.error?.cause?.code ?? r.error?.message}) after ${fTries + 1} tries`);
+			}
+			fTries++;
+			await sleep(500 * 2 ** (fTries - 1));
 		}
 	}
 	return { commit };

@@ -3,29 +3,75 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import html
+import io
 import json
 import re
 import sqlite3
 import time
 import uuid
+import zipfile
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 MAX_PART = 512 * 1024
 MAX_BUNDLE = 96 * 1024 * 1024
 MAX_FILE = 16 * 1024 * 1024
 MAX_FILES = 2048
 MAX_PROJECT_FILES = 4096
+WEB_LINK_S = 30 * 60
 GLOBAL_NAME = "全局 Skill 库"
 GLOBAL_NAMES = frozenset({GLOBAL_NAME, "_global"})
 ID = re.compile(r"^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$")
+SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.I)
 EXCLUDED = {".git", "node_modules", "__pycache__", ".ds_store", ".env", "credentials.json", "secrets.json",
             ".ssh", ".aws", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "local.md", "local.json", ".local"}
 LOCAL_ONLY = re.compile(r"\.local\.(?:md|json|ya?ml|py|txt)$", re.I)
+
+
+def zip_disposition(filename: str) -> str:
+    clean = re.sub(r'[\r\n"\\]+', "_", filename).strip() or "skills.zip"
+    ascii_name = re.sub(r"[^\x20-\x7e]+", "_", clean).strip(" _") or "skills.zip"
+    if not ascii_name.lower().endswith(".zip"):
+        ascii_name += ".zip"
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(clean)}'
+
+
+def _web_key(cfg) -> bytes:
+    return hashlib.sha256(b"ferry-skills-web\0" + (getattr(cfg, "secret", "") or "").encode("utf-8")).digest()
+
+
+def sign_web_token(cfg, owner: str, project: str, expires: int) -> str:
+    owner_b64 = base64.urlsafe_b64encode(owner.encode("utf-8")).decode("ascii").rstrip("=")
+    body = f"{project}.{int(expires)}.{owner_b64}"
+    mac = hmac.new(_web_key(cfg), body.encode("ascii"), hashlib.sha256).digest()[:18]
+    sig = base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")
+    return f"{body}.{sig}"
+
+
+def verify_web_token(cfg, token: str, now: float) -> tuple[str, str, int] | str:
+    parts = token.split(".")
+    if len(parts) != 4 or not ID.fullmatch(parts[0]) or not parts[1].isdigit():
+        return "bad"
+    try:
+        pad = "=" * (-len(parts[2]) % 4)
+        owner = base64.urlsafe_b64decode((parts[2] + pad).encode("ascii")).decode("utf-8")
+        good = sign_web_token(cfg, owner, parts[0], int(parts[1]))
+    except Exception:
+        return "bad"
+    if not hmac.compare_digest(good.encode("ascii"), token.encode("utf-8", "replace")):
+        return "bad"
+    exp = int(parts[1])
+    if now > exp:
+        return "expired"
+    return owner, parts[0], exp
 
 
 def safe_path(value: str) -> str:
@@ -58,7 +104,7 @@ def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def resource(value: dict) -> dict:
+def resource(value: dict, known_blobs: dict[str, int] | None = None) -> dict:
     path = safe_path(value["path"])
     kind = kind_of(path)
     files = value["files"]
@@ -73,14 +119,29 @@ def resource(value: dict) -> dict:
         if name.casefold() in names:
             raise ValueError("duplicate or case-conflicting file path")
         names.add(name.casefold())
-        data = base64.b64decode(f["data"], validate=True)
-        if len(data) > MAX_FILE:
-            raise ValueError("each file must be at most 16 MiB")
-        sha = hashlib.sha256(data).hexdigest()
-        if f.get("sha256", sha) != sha:
-            raise ValueError("file checksum mismatch")
-        clean.append({"path": name, "data": base64.b64encode(data).decode(), "sha256": sha,
-                      "executable": bool(f.get("executable", False)), "bytes": len(data)})
+        raw_data = f.get("data")
+        if raw_data is None:
+            if kind == "hooks":
+                raise ValueError("hooks require inline file data")
+            sha = f.get("sha256")
+            if known_blobs is None or not isinstance(sha, str) or not SHA_RE.fullmatch(sha) or sha not in known_blobs:
+                raise ValueError("missing file data or unknown blob sha256")
+            size = known_blobs[sha]
+            if size > MAX_FILE:
+                raise ValueError("each file must be at most 16 MiB")
+            if "bytes" in f and (isinstance(f["bytes"], bool) or f["bytes"] != size):
+                raise ValueError("file size mismatch")
+            clean.append({"path": name, "sha256": sha,
+                          "executable": bool(f.get("executable", False)), "bytes": size})
+        else:
+            data = base64.b64decode(raw_data, validate=True)
+            if len(data) > MAX_FILE:
+                raise ValueError("each file must be at most 16 MiB")
+            sha = hashlib.sha256(data).hexdigest()
+            if f.get("sha256", sha) != sha:
+                raise ValueError("file checksum mismatch")
+            clean.append({"path": name, "data": base64.b64encode(data).decode(), "sha256": sha,
+                          "executable": bool(f.get("executable", False)), "bytes": len(data)})
     if kind == "skill" and path + "/SKILL.md" not in {f["path"] for f in clean}:
         raise ValueError("a skill needs SKILL.md")
     if kind == "hooks":
@@ -160,7 +221,7 @@ class Resources:
             c.execute("INSERT INTO projects VALUES(?,?,?)", (project, owner, name))
         return {"id": project, "name": name}
 
-    def read(self, owner, project, revision=None, path=None):
+    def read(self, owner, project, revision=None, path=None, base_hash=None, meta_only: bool = False):
         with self.db() as c:
             p = self.owned(c, owner, project)
             if revision is None:
@@ -174,13 +235,93 @@ class Resources:
                       "resources": index(snapshot)}
             if path is not None:
                 selected = snapshot.get(path)
-                if selected:
+                if selected and not meta_only:
                     for f in selected["files"]:
                         data = c.execute("SELECT data FROM resource_blobs WHERE owner=? AND sha=?",
                                          (owner, f["sha256"])).fetchone()[0]
                         f["data"] = base64.b64encode(data).decode()
+                elif selected and meta_only:
+                    selected = {"ver": selected.get("ver", 1), **selected,
+                                "files": [{k: v for k, v in f.items() if k != "data"} for f in selected["files"]]}
                 result["resource"] = selected
+                if base_hash and SHA_RE.fullmatch(str(base_hash)):
+                    found_base = None
+                    for hist in c.execute("SELECT rev, snapshot FROM revisions WHERE project=? ORDER BY rev DESC LIMIT 100", (project,)):
+                        cand = json.loads(hist["snapshot"]).get(path)
+                        if cand and cand.get("hash") == base_hash:
+                            found_base = {
+                                "ver": cand.get("ver", 1),
+                                "revision": int(hist["rev"]),
+                                **cand,
+                                "files": [{k: v for k, v in f.items() if k != "data"} for f in cand["files"]],
+                            }
+                            break
+                    result["base_resource"] = found_base
             return result
+
+    def have_blobs(self, owner, project, body):
+        if not isinstance(body, dict):
+            raise ValueError("expected a blob hash object")
+        shas = body.get("shas")
+        if not isinstance(shas, list) or len(shas) > MAX_PROJECT_FILES:
+            raise ValueError(f"expected 0–{MAX_PROJECT_FILES} blob hashes")
+        clean = []
+        seen = set()
+        for s in shas:
+            if not isinstance(s, str) or not SHA_RE.fullmatch(s):
+                raise ValueError("invalid blob sha256")
+            if s not in seen:
+                seen.add(s)
+                clean.append(s)
+        with self.db() as c:
+            self.owned(c, owner, project)
+            found = set()
+            for i in range(0, len(clean), 500):
+                batch = clean[i:i + 500]
+                marks = ",".join("?" for _ in batch)
+                for row in c.execute(f"SELECT sha FROM resource_blobs WHERE owner=? AND sha IN ({marks})", (owner, *batch)):
+                    found.add(row["sha"])
+            return {"have": sorted(found)}
+
+    def export_zip(self, owner, project, path=None, revision=None) -> tuple[str, bytes]:
+        with self.db() as c:
+            p = self.owned(c, owner, project)
+            if revision is None:
+                row = c.execute("SELECT * FROM revisions WHERE project=? ORDER BY rev DESC LIMIT 1", (project,)).fetchone()
+            else:
+                row = c.execute("SELECT * FROM revisions WHERE project=? AND rev=?", (project, revision)).fetchone()
+                if revision != 0 and row is None:
+                    raise HTTPException(404, "revision not found")
+            snapshot = json.loads(row["snapshot"]) if row else {}
+            if path is not None:
+                item = snapshot.get(path)
+                if item is None:
+                    raise HTTPException(404, "skill not found")
+                items = [item]
+                zip_name = f"{item['path'].rsplit('/', 1)[-1]}.zip"
+            else:
+                items = [r for r in snapshot.values() if r.get("kind") == "skill"]
+                if not items:
+                    raise HTTPException(404, "no skills in this workspace")
+                items.sort(key=lambda r: r["path"])
+                zip_name = "ferry-skills.zip" if p["name"] in GLOBAL_NAMES else f"{p['name']}-skills.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in items:
+                    base_path = item["path"]
+                    folder = base_path.rsplit("/", 1)[-1]
+                    for f in item["files"]:
+                        rel = f["path"][len(base_path) + 1:] if f["path"].startswith(base_path + "/") else f["path"].rsplit("/", 1)[-1]
+                        arcname = f"{folder}/{rel}"
+                        blob_row = c.execute("SELECT data FROM resource_blobs WHERE owner=? AND sha=?", (owner, f["sha256"])).fetchone()
+                        if blob_row is None:
+                            raise HTTPException(404, "blob not found")
+                        zi = zipfile.ZipInfo(arcname)
+                        zi.compress_type = zipfile.ZIP_DEFLATED
+                        zi.create_system = 3
+                        zi.external_attr = (0o100755 if f.get("executable") else 0o100644) << 16
+                        zf.writestr(zi, bytes(blob_row[0]))
+            return zip_name, buf.getvalue()
 
     def read_blobs(self, owner, project, body):
         sha_re = re.compile(r"^[a-f0-9]{64}$")
@@ -272,7 +413,21 @@ class Resources:
             change = json.loads(body)
             if not isinstance(change, dict) or not isinstance(change.get("put", []), list) or not isinstance(change.get("delete", []), list):
                 raise ValueError("expected put and delete arrays")
-            puts = [resource(r) for r in change.get("put", [])]
+            raw_puts = change.get("put", [])
+            need_shas = sorted({
+                f["sha256"]
+                for r in raw_puts if isinstance(r, dict)
+                for f in (r.get("files") if isinstance(r.get("files"), list) else [])
+                if isinstance(f, dict) and f.get("data") is None and isinstance(f.get("sha256"), str) and SHA_RE.fullmatch(f["sha256"])
+            })
+            known_blobs: dict[str, int] = {}
+            for i in range(0, len(need_shas), 500):
+                batch = need_shas[i:i + 500]
+                marks = ",".join("?" for _ in batch)
+                for r_blob in c.execute(f"SELECT sha, length(data) AS sz FROM resource_blobs WHERE owner=? AND sha IN ({marks})",
+                                        (owner, *batch)):
+                    known_blobs[r_blob["sha"]] = int(r_blob["sz"])
+            puts = [resource(r, known_blobs) for r in raw_puts]
             deletes = [safe_path(p) for p in change.get("delete", [])]
             if not puts and not deletes:
                 raise ValueError("choose at least one resource")
@@ -305,8 +460,9 @@ class Resources:
                     r["ver"] = int(prev.get("ver", 1))
                     r["updated"] = prev.get("updated", now)
                 for f in r["files"]:
-                    c.execute("INSERT OR IGNORE INTO resource_blobs VALUES(?,?,?)",
-                              (owner, f["sha256"], base64.b64decode(f.pop("data"))))
+                    if "data" in f:
+                        c.execute("INSERT OR IGNORE INTO resource_blobs VALUES(?,?,?)",
+                                  (owner, f["sha256"], base64.b64decode(f.pop("data"))))
                 snapshot[r["path"]] = r
             all_paths = [f["path"].casefold() for r in snapshot.values() for f in r["files"]]
             if len(all_paths) > MAX_PROJECT_FILES or len(set(all_paths)) != len(all_paths):
@@ -335,9 +491,91 @@ class Resources:
             return {"ok": True, "revision": rev + 1}
 
 
+def _fmt_bytes(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def _web_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    }
+
+
+def _render_skills_web_page(token: str, proj_name: str, skills: list[dict], expires_in: int) -> str:
+    esc = lambda s: html.escape(str(s), quote=True)
+    total_files = sum(len(s.get("files") or []) for s in skills)
+    total_bytes = sum(sum(int(f.get("bytes") or 0) for f in (s.get("files") or [])) for s in skills)
+    mins = max(1, round(expires_in / 60))
+    cards = []
+    for s in sorted(skills, key=lambda x: x["path"].lower()):
+        path = s["path"]
+        name = path.rsplit("/", 1)[-1]
+        ver = s.get("ver", 1)
+        files = s.get("files") or []
+        fbytes = sum(int(f.get("bytes") or 0) for f in files)
+        prefix = path + "/"
+        rows = []
+        for f in files:
+            rel = f["path"][len(prefix):] if f["path"].startswith(prefix) else f["path"]
+            rows.append(f'<li><span>{esc(rel)}</span><span class="sz">{esc(_fmt_bytes(int(f.get("bytes") or 0)))}</span></li>')
+        dl = f"/m/skills/{esc(token)}/zip?path={quote(path, safe='')}"
+        cards.append(
+            f'<article class="card">'
+            f'<div class="head"><div><h2>{esc(name)} <span class="badge">v{esc(ver)}</span></h2>'
+            f'<div class="meta">{len(files)} 个文件 · {esc(_fmt_bytes(fbytes))}</div></div>'
+            f'<a class="btn primary" href="{dl}">下载 ZIP</a></div>'
+            f'<div class="cmd">Client 命令：<code>/sync install {esc(name)}</code></div>'
+            f'<details><summary>查看全部文件（{len(files)}）</summary><ul class="files">{"".join(rows)}</ul></details>'
+            f'</article>'
+        )
+    body = "".join(cards) if cards else '<div class="empty">这个空间里还没有 Skill。请先在客户端运行 <code>/sync upload</code> 上传。</div>'
+    all_btn = f'<a class="btn" href="/m/skills/{esc(token)}/zip">全部打包下载 ZIP</a>' if skills else ""
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ferry Skills · {esc(proj_name)}</title>
+<style>
+:root{{--bg:#f6f7f9;--card:#fff;--fg:#1c1f24;--muted:#5c6573;--border:#e2e6ec;--accent:#1f6feb;--accent-fg:#fff}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+.wrap{{max-width:860px;margin:0 auto;padding:24px 16px 48px}}
+.top{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:18px}}
+h1{{margin:0;font-size:20px}}h2{{margin:0;font-size:16px;display:flex;align-items:center;gap:8px}}
+.sub{{color:var(--muted);font-size:13px;margin-top:4px}}
+.badge{{font-size:12px;font-weight:600;background:#eef3ff;color:#1f57c3;padding:1px 7px;border-radius:999px}}
+.card{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:12px}}
+.head{{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}}
+.meta{{color:var(--muted);font-size:13px;margin-top:2px}}
+.cmd{{margin-top:10px;font-size:12px;color:var(--muted)}}
+code{{background:#f0f2f6;padding:2px 6px;border-radius:5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
+.btn{{display:inline-block;text-decoration:none;border:1px solid var(--border);background:#fff;color:var(--fg);padding:7px 14px;border-radius:8px;font-weight:500;font-size:13px}}
+.btn.primary{{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}}
+.btn:hover{{opacity:.9}}
+details{{margin-top:10px}}summary{{cursor:pointer;color:var(--muted);font-size:13px;user-select:none}}
+.files{{list-style:none;margin:8px 0 0;padding:8px 0 0;border-top:1px solid var(--border);max-height:260px;overflow:auto}}
+.files li{{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}}
+.sz{{color:var(--muted);white-space:nowrap}}
+.tip{{background:#fff;border:1px solid var(--border);border-radius:10px;padding:12px 14px;font-size:13px;color:var(--muted);margin-bottom:16px}}
+.empty{{background:#fff;border:1px dashed var(--border);border-radius:10px;padding:32px;text-align:center;color:var(--muted)}}
+</style></head><body><div class="wrap">
+<header class="top"><div><h1>Ferry Skills · {esc(proj_name)}</h1>
+<div class="sub">共 {len(skills)} 个 Skill · {total_files} 个文件 · {esc(_fmt_bytes(total_bytes))} · 本页链接约 {mins} 分钟后失效</div></div>
+<div>{all_btn}</div></header>
+<div class="tip">下载 ZIP 后直接解压到 <code>~/.ferry/skills/</code>（Windows 为 <code>%USERPROFILE%\\.ferry\\skills\\</code>）即可使用；上传修改请仍通过客户端 <code>/sync upload</code>。</div>
+{body}
+</div></body></html>"""
+
+
 def mount_resources(app, cfg, audit_log, write):
     store = Resources(cfg.data_dir)
     app.state.resources = store
+    web_hits: dict[str, deque[float]] = {}
 
     @app.exception_handler(ResourceError)
     async def bad_resource(request, exc):
@@ -348,6 +586,17 @@ def mount_resources(app, cfg, audit_log, write):
             return fn(*args, **kwargs)
         except (ValueError, KeyError, TypeError, UnicodeError, AttributeError) as e:
             raise ResourceError(str(e)) from e
+
+    def allow_web(request: Request) -> bool:
+        ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")
+        now = time.time()
+        q = web_hits.setdefault(ip, deque())
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= 60:
+            return False
+        q.append(now)
+        return True
 
     @app.get("/v1/ferry/resources/projects")
     async def projects(request: Request):
@@ -361,8 +610,16 @@ def mount_resources(app, cfg, audit_log, write):
         return checked(store.create, request.state.user, b.get("name", ""))
 
     @app.get("/v1/ferry/resources/projects/{project}")
-    async def read(project: str, request: Request, revision: int | None = None, path: str | None = None):
-        return store.read(request.state.user, project, revision, path)
+    async def read(project: str, request: Request, revision: int | None = None, path: str | None = None,
+                   base_hash: str | None = None, meta: bool = False):
+        return store.read(request.state.user, project, revision, path, base_hash=base_hash, meta_only=meta)
+
+    @app.post("/v1/ferry/resources/projects/{project}/have")
+    async def have(project: str, request: Request):
+        raw = await request.body()
+        if len(raw) > MAX_PART:
+            raise HTTPException(413, "hash list too large")
+        return checked(store.have_blobs, request.state.user, project, checked(json.loads, raw))
 
     @app.post("/v1/ferry/resources/projects/{project}/blobs")
     async def blobs(project: str, request: Request):
@@ -370,6 +627,50 @@ def mount_resources(app, cfg, audit_log, write):
         if len(raw) > MAX_PART:
             raise HTTPException(413, "blob request too large")
         return checked(store.read_blobs, request.state.user, project, checked(json.loads, raw))
+
+    @app.get("/v1/ferry/resources/projects/{project}/zip")
+    async def project_zip(project: str, request: Request, revision: int | None = None, path: str | None = None):
+        filename, data = store.export_zip(request.state.user, project, path=path, revision=revision)
+        return Response(content=data, media_type="application/zip",
+                        headers={"Content-Disposition": zip_disposition(filename), "Cache-Control": "no-store"})
+
+    @app.post("/v1/ferry/resources/projects/{project}/web-link")
+    async def web_link(project: str, request: Request):
+        with store.db() as c:
+            store.owned(c, request.state.user, project)
+        exp = int(time.time() + WEB_LINK_S)
+        token = sign_web_token(cfg, request.state.user, project, exp)
+        rel = f"/m/skills/{token}"
+        base = (getattr(cfg, "public_url", "") or "").rstrip("/")
+        return {"path": rel, "url": f"{base}{rel}" if base else rel, "expires_in": WEB_LINK_S}
+
+    @app.get("/m/skills/{token}")
+    async def skills_web_page(token: str, request: Request):
+        if not allow_web(request):
+            return HTMLResponse("Too many requests.", status_code=429, headers=_web_headers())
+        now = time.time()
+        ver = verify_web_token(cfg, token, now)
+        if isinstance(ver, str):
+            msg = "下载链接已过期，请在客户端重新运行 /sync web 生成新链接。" if ver == "expired" else "无效的下载链接。"
+            return HTMLResponse(f"<!doctype html><meta charset='utf-8'><p style='font:15px sans-serif;padding:24px'>{msg}</p>",
+                                status_code=410 if ver == "expired" else 403, headers=_web_headers())
+        owner, project, exp = ver
+        data = store.read(owner, project)
+        skills = [r for r in data["resources"] if r.get("kind") == "skill"]
+        return HTMLResponse(_render_skills_web_page(token, data["name"], skills, max(0, int(exp - now))),
+                            headers=_web_headers())
+
+    @app.get("/m/skills/{token}/zip")
+    async def skills_web_zip(token: str, request: Request, path: str | None = None, revision: int | None = None):
+        if not allow_web(request):
+            return Response("Too many requests.", status_code=429)
+        ver = verify_web_token(cfg, token, time.time())
+        if isinstance(ver, str):
+            return Response("Expired or invalid link.", status_code=410 if ver == "expired" else 403)
+        owner, project, _exp = ver
+        filename, data = store.export_zip(owner, project, path=path, revision=revision)
+        return Response(content=data, media_type="application/zip",
+                        headers={"Content-Disposition": zip_disposition(filename), **_web_headers()})
 
     @app.get("/v1/ferry/resources/projects/{project}/history")
     async def history(project: str, request: Request):

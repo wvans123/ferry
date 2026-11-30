@@ -2,12 +2,14 @@
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import socket
 import subprocess
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -17,7 +19,7 @@ from fastapi import HTTPException
 
 from ferry_server.app import create_app
 from ferry_server.config import load_default
-from ferry_server.resources import MAX_PART, Resources, resource
+from ferry_server.resources import MAX_PART, Resources, resource, sign_web_token
 
 
 def make(tmp_path, monkeypatch):
@@ -273,7 +275,125 @@ if (mode === 'upload') {
         uploads = [r["bytes"] for r in rows if r.get("path", "").startswith("/v1/ferry/resources/")]
         assert max(uploads) == 90000
         assert len([n for n in uploads if n == 90000]) >= 6
+        # Incremental upload: editing only check.py uploads a tiny commit omitting the 409 KB data.bin!
+        (skill / "scripts/check.py").write_text("print('v3-delta')\n", encoding="utf-8")
+        delta_script = """
+import { collectResourceMetaAsync, createResourceClient } from './client/lib/resources.mjs';
+import { readFile } from 'node:fs/promises';
+const [server, root, project] = process.argv.slice(2);
+const c = createResourceClient({server, token:'token-a', chunkBytes:90000});
+const path = '.ferry/skills/research';
+const head = await c.api(`projects/${project}`);
+const { resource: meta, filePaths } = await collectResourceMetaAsync(root, path);
+const have = await c.have(project, meta.files.map((f) => f.sha256));
+const prepared = { ...meta, files: await Promise.all(meta.files.map(async (f) => have.has(f.sha256) ? f : { ...f, data: (await readFile(filePaths.get(f.path))).toString('base64') })) };
+const res = await c.upload(project, head.revision, [prepared], undefined, [], { knownServerShas: have });
+console.log(JSON.stringify({ revision: res.revision, haveCount: have.size }));
+"""
+        delta_proc = subprocess.run(["node", "--input-type=module", "-", url, str(root), p],
+                                    input=delta_script, text=True, capture_output=True, cwd=source, timeout=60)
+        assert delta_proc.returncode == 0, delta_proc.stderr
+        delta_res = json.loads(delta_proc.stdout)
+        assert delta_res["revision"] == 3
+        assert delta_res["haveCount"] == 4  # all 4 unchanged files (incl. 409 KB data.bin) skipped!
+        rows_after = [json.loads(line) for line in (cfg.data_dir / "access.jsonl").read_text().splitlines()]
+        commit_rows = [r for r in rows_after[len(rows):] if "/commit" in r.get("path", "")]
+        assert len(commit_rows) == 1 and commit_rows[0]["bytes"] < 4096
+        with httpx.Client(base_url=url) as client:
+            client.cookies.set("ferry_admin", (cfg.data_dir.parent / "admin-key").read_text().strip())
+            v3 = client.get(f"/admin/api/resources/{p}", params={"user": "Alice", "path": ".ferry/skills/research"}).json()["resource"]
+            data_bin = next(f for f in v3["files"] if f["path"].endswith("data.bin"))
+            assert base64.b64decode(data_bin["data"]) == bytes(range(256)) * 1600
     finally:
         server.should_exit = True
         worker.join(timeout=10)
         sock.close()
+
+
+def test_incremental_have_blob_ref_base_lookup_zip_and_signed_web_page(tmp_path, monkeypatch):
+    cfg, app = make(tmp_path, monkeypatch)
+    cfg.public_url = "https://ferry.example.test"
+    a, b = {"Authorization": "Bearer token-a"}, {"Authorization": "Bearer token-b"}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as c:
+            p = (await c.post("/v1/ferry/resources/projects", headers=a, json={"name": "_global"})).json()["id"]
+            big_bytes = b"\x00\x01\x02BIG-TEMPLATE" * 1024
+            big_sha = hashlib.sha256(big_bytes).hexdigest()
+            v1 = {
+                "path": ".ferry/skills/hw-ppt",
+                "files": [
+                    {"path": ".ferry/skills/hw-ppt/SKILL.md", "data": base64.b64encode(b"v1 body\n").decode()},
+                    {"path": ".ferry/skills/hw-ppt/scripts/run.sh", "data": base64.b64encode(b"#!/bin/sh\necho hi\n").decode(), "executable": True},
+                    {"path": ".ferry/skills/hw-ppt/templates/deck.bin", "data": base64.b64encode(big_bytes).decode()},
+                ],
+            }
+            r1 = await c.post(commit_url(p, 0), headers=a, json={"put": [v1]})
+            assert r1.status_code == 200 and r1.json()["revision"] == 1
+            head1 = (await c.get(f"/v1/ferry/resources/projects/{p}", headers=a)).json()
+            v1_hash = head1["resources"][0]["hash"]
+
+            # /have reports existing hashes and ignores unknown ones; isolated per account.
+            unknown_sha = "0" * 64
+            hv = (await c.post(f"/v1/ferry/resources/projects/{p}/have", headers=a, json={"shas": [big_sha, unknown_sha]})).json()
+            assert hv == {"have": [big_sha]}
+            assert (await c.post(f"/v1/ferry/resources/projects/{p}/have", headers=b, json={"shas": [big_sha]})).status_code == 404
+
+            # Incremental commit omits 'data' for unchanged big_bytes and run.sh!
+            run_sha = hashlib.sha256(b"#!/bin/sh\necho hi\n").hexdigest()
+            v2 = {
+                "path": ".ferry/skills/hw-ppt",
+                "files": [
+                    {"path": ".ferry/skills/hw-ppt/SKILL.md", "data": base64.b64encode(b"v2 body\n").decode()},
+                    {"path": ".ferry/skills/hw-ppt/scripts/run.sh", "sha256": run_sha, "bytes": 18, "executable": True},
+                    {"path": ".ferry/skills/hw-ppt/templates/deck.bin", "sha256": big_sha, "bytes": len(big_bytes)},
+                ],
+            }
+            r2 = await c.post(commit_url(p, 1), headers=a, json={"put": [v2]})
+            assert r2.status_code == 200 and r2.json()["revision"] == 2
+
+            # Omitting 'data' with an unknown sha must fail with 400.
+            bad_ref = {
+                "path": ".ferry/skills/hw-ppt",
+                "files": [
+                    {"path": ".ferry/skills/hw-ppt/SKILL.md", "data": base64.b64encode(b"v3\n").decode()},
+                    {"path": ".ferry/skills/hw-ppt/templates/missing.bin", "sha256": unknown_sha, "bytes": 10},
+                ],
+            }
+            assert (await c.post(commit_url(p, 2), headers=a, json={"put": [bad_ref]})).status_code == 400
+
+            # base_hash + meta=1 returns base_resource metadata without inlining file bytes.
+            meta_res = (await c.get(f"/v1/ferry/resources/projects/{p}?path=.ferry%2Fskills%2Fhw-ppt&base_hash={v1_hash}&meta=1", headers=a)).json()
+            assert meta_res["base_resource"]["hash"] == v1_hash
+            assert meta_res["base_resource"]["revision"] == 1
+            assert all("data" not in f for f in meta_res["base_resource"]["files"])
+            assert all("data" not in f for f in meta_res["resource"]["files"])
+
+            # Direct authenticated ZIP download preserves files and POSIX executable bits.
+            z_resp = await c.get(f"/v1/ferry/resources/projects/{p}/zip?path=.ferry%2Fskills%2Fhw-ppt", headers=a)
+            assert z_resp.status_code == 200 and z_resp.headers["content-type"] == "application/zip"
+            with zipfile.ZipFile(io.BytesIO(z_resp.content)) as zf:
+                assert sorted(zf.namelist()) == ["hw-ppt/SKILL.md", "hw-ppt/scripts/run.sh", "hw-ppt/templates/deck.bin"]
+                assert zf.read("hw-ppt/SKILL.md") == b"v2 body\n"
+                assert zf.read("hw-ppt/templates/deck.bin") == big_bytes
+                assert (zf.getinfo("hw-ppt/scripts/run.sh").external_attr >> 16) & 0o111
+
+            # Local admin ZIP endpoint requires admin cookie and returns ZIP.
+            assert (await c.get(f"/admin/api/resources/{p}/zip?user=Alice")).status_code == 403
+            c.cookies.set("ferry_admin", (tmp_path / "admin-key").read_text().strip())
+            az = await c.get(f"/admin/api/resources/{p}/zip?user=Alice")
+            assert az.status_code == 200 and zipfile.is_zipfile(io.BytesIO(az.content))
+
+            # Signed expiring visual web page (/m/skills/{token}) works without Bearer auth, blocks tampered/expired tokens.
+            wl = (await c.post(f"/v1/ferry/resources/projects/{p}/web-link", headers=a, json={})).json()
+            assert wl["url"].startswith("https://ferry.example.test/m/skills/")
+            page = await c.get(wl["path"])
+            assert page.status_code == 200 and "hw-ppt" in page.text and "下载 ZIP" in page.text
+            web_zip = await c.get(wl["path"] + "/zip?path=.ferry%2Fskills%2Fhw-ppt")
+            assert web_zip.status_code == 200 and zipfile.is_zipfile(io.BytesIO(web_zip.content))
+            assert (await c.get(wl["path"] + "tampered")).status_code == 403
+            expired_tok = sign_web_token(cfg, "Alice", p, int(time.time()) - 10)
+            assert (await c.get(f"/m/skills/{expired_tok}")).status_code == 410
+            assert (await c.get(f"/m/skills/{expired_tok}/zip")).status_code == 410
+
+    asyncio.run(go())

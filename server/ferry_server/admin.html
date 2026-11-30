@@ -298,8 +298,9 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
         <div class="field" id="rsAccountField" hidden><label class="f" for="rsAccount">账户</label><select id="rsAccount"></select></div>
         <div class="field"><label class="f" for="rsProject">工作区</label><select id="rsProject"></select></div>
         <span class="grow"></span>
+        <button class="btn" id="rsDownloadAll" hidden title="打包下载当前工作区的全部 Skill 为 ZIP">全部打包下载 ZIP</button>
         <button class="btn" id="rsRefresh">刷新</button>
-        <span class="muted" style="font-size:13px">Client 输入 <code>/sync</code> 上传或拉取</span>
+        <span class="muted" style="font-size:13px">Client 输入 <code>/sync</code> 或 <code>/sync web</code></span>
       </div>
       <p class="msg" id="rsMsg" role="status" aria-live="polite"></p>
       <div class="skill-layout">
@@ -314,6 +315,7 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
             <div class="skill-editor-head">
               <div class="skill-title"><h2 id="rsSkillName"></h2><p id="rsSkillPath"></p></div>
               <label class="skill-history"><span class="f">历史</span><select id="rsRevision" aria-label="查看历史版本"></select></label>
+              <button class="btn" id="rsDownloadZip" title="打包下载当前查看版本的 Skill 为 ZIP">下载 ZIP</button>
               <button class="btn" id="rsRestore" title="将当前查看的历史内容保存为新版本">恢复历史</button>
             </div>
             <div class="skill-workbench">
@@ -874,6 +876,7 @@ async function rsSnapshot() {
   RS.skills = RS.snapshot.resources.filter(r => r.kind === "skill");
   $("rsSkillCount").textContent = String(RS.skills.length);
   $("rsSkillEmpty").hidden = RS.skills.length > 0;
+  $("rsDownloadAll").hidden = !RS.skills.length;
   if (!RS.skills.length) $("rsSkillEmpty").innerHTML = '这个工作区还没有 skill。<br>在 Client 运行 <code>/sync upload &lt;名字&gt;</code> 上传。';
   rsRenderSkills();
   const next = RS.skills.some(r => r.path === path) ? path : RS.skills[0]?.path || "";
@@ -961,6 +964,16 @@ function rsSwitch(id, fn) { return rsHandle(async () => {
   await fn(); select.dataset.previous = next;
 }); }
 $("rsRefresh").onclick = rsHandle(loadResources);
+$("rsDownloadAll").onclick = () => {
+  if (!$("rsProject").value) return;
+  const rev = $("rsRevision").value;
+  window.location.href = "/admin/api/resources/" + $("rsProject").value + "/zip?" + rsQuery(rev ? { revision: rev } : {});
+};
+$("rsDownloadZip").onclick = () => {
+  if (!$("rsProject").value || !RS.path) return;
+  const rev = $("rsRevision").value;
+  window.location.href = "/admin/api/resources/" + $("rsProject").value + "/zip?" + rsQuery({ path: RS.path, ...(rev ? { revision: rev } : {}) });
+};
 $("rsAccount").onchange = rsSwitch("rsAccount", () => rsProjects());
 $("rsProject").onchange = rsSwitch("rsProject", rsHistory);
 $("rsRevision").onchange = rsSwitch("rsRevision", rsSnapshot);

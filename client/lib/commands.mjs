@@ -354,12 +354,12 @@ export function createCommands(cfg, deps) {
 		});
 
 		pi.registerCommand("skills", {
-			description: "List loaded skills, or install/upload via /skills install [name] | /skills upload [name]",
-			getArgumentCompletions: (prefix) => ["install", "upload", "status"].filter((x) => x.startsWith(prefix.trim()))
+			description: "List loaded skills, or install/upload/web via /skills install [name] | /skills upload [name] | /skills web",
+			getArgumentCompletions: (prefix) => ["install", "upload", "web", "status"].filter((x) => x.startsWith(prefix.trim()))
 				.map((x) => ({ value: x, label: x })),
 			handler: async (args, ctx) => {
 				const raw = String(args ?? "").trim();
-				if (/^(install|upload|push|pull|status|sync)(\s|$)/i.test(raw) && cfg.runSyncCommand) {
+				if (/^(install|upload|push|pull|web|status|sync)(\s|$)/i.test(raw) && cfg.runSyncCommand) {
 					const forwarded = raw.replace(/^sync\s*/i, "");
 					return cfg.runSyncCommand(forwarded, ctx);
 				}
