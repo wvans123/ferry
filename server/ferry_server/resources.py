@@ -221,7 +221,7 @@ class Resources:
             c.execute("INSERT INTO projects VALUES(?,?,?)", (project, owner, name))
         return {"id": project, "name": name}
 
-    def read(self, owner, project, revision=None, path=None, base_hash=None, meta_only: bool = False):
+    def read(self, owner, project, revision=None, path=None, base_hash=None, local_hash=None, meta_only: bool = False):
         with self.db() as c:
             p = self.owned(c, owner, project)
             if revision is None:
@@ -231,8 +231,17 @@ class Resources:
                 if revision != 0 and row is None:
                     raise HTTPException(404, "revision not found")
             snapshot = json.loads(row["snapshot"]) if row else {}
-            result = {"id": project, "name": p["name"], "revision": row["rev"] if row else 0,
+            cur_rev = int(row["rev"]) if row else 0
+            result = {"id": project, "name": p["name"], "revision": cur_rev,
                       "resources": index(snapshot)}
+            if path is None and revision is None and cur_rev > 0:
+                deleted: dict[str, dict] = {}
+                for hist in c.execute("SELECT rev, snapshot FROM revisions WHERE project=? ORDER BY rev DESC LIMIT 200", (project,)):
+                    hsnap = json.loads(hist["snapshot"])
+                    for hp, hres in hsnap.items():
+                        if hp not in snapshot and hp not in deleted and hres.get("kind") == "skill":
+                            deleted[hp] = {"path": hp, "last_hash": hres.get("hash"), "last_rev": int(hist["rev"])}
+                result["deleted"] = [deleted[k] for k in sorted(deleted)]
             if path is not None:
                 selected = snapshot.get(path)
                 if selected and not meta_only:
@@ -244,19 +253,32 @@ class Resources:
                     selected = {"ver": selected.get("ver", 1), **selected,
                                 "files": [{k: v for k, v in f.items() if k != "data"} for f in selected["files"]]}
                 result["resource"] = selected
-                if base_hash and SHA_RE.fullmatch(str(base_hash)):
+                want_base = base_hash if (base_hash and SHA_RE.fullmatch(str(base_hash))) else None
+                want_local = local_hash if (local_hash and SHA_RE.fullmatch(str(local_hash))) else None
+                if want_base or want_local:
                     found_base = None
-                    for hist in c.execute("SELECT rev, snapshot FROM revisions WHERE project=? ORDER BY rev DESC LIMIT 100", (project,)):
+                    local_ancestor = False
+                    for hist in c.execute("SELECT rev, snapshot FROM revisions WHERE project=? AND rev<=? ORDER BY rev DESC LIMIT 200",
+                                          (project, cur_rev)):
                         cand = json.loads(hist["snapshot"]).get(path)
-                        if cand and cand.get("hash") == base_hash:
+                        if not cand:
+                            continue
+                        ch = cand.get("hash")
+                        if want_base and found_base is None and ch == want_base:
                             found_base = {
                                 "ver": cand.get("ver", 1),
                                 "revision": int(hist["rev"]),
                                 **cand,
                                 "files": [{k: v for k, v in f.items() if k != "data"} for f in cand["files"]],
                             }
+                        if want_local and ch == want_local:
+                            local_ancestor = True
+                        if (not want_base or found_base is not None) and (not want_local or local_ancestor):
                             break
-                    result["base_resource"] = found_base
+                    if want_base:
+                        result["base_resource"] = found_base
+                    if want_local:
+                        result["local_is_ancestor"] = local_ancestor
             return result
 
     def have_blobs(self, owner, project, body):
@@ -611,8 +633,8 @@ def mount_resources(app, cfg, audit_log, write):
 
     @app.get("/v1/ferry/resources/projects/{project}")
     async def read(project: str, request: Request, revision: int | None = None, path: str | None = None,
-                   base_hash: str | None = None, meta: bool = False):
-        return store.read(request.state.user, project, revision, path, base_hash=base_hash, meta_only=meta)
+                   base_hash: str | None = None, local_hash: str | None = None, meta: bool = False):
+        return store.read(request.state.user, project, revision, path, base_hash=base_hash, local_hash=local_hash, meta_only=meta)
 
     @app.post("/v1/ferry/resources/projects/{project}/have")
     async def have(project: str, request: Request):

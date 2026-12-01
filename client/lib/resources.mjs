@@ -176,6 +176,7 @@ export async function collectResourceMetaAsync(root, path, source = null, { sign
 	if (source && (await lstatAsync(source)).isSymbolicLink()) throw new Error("A resource source cannot be a symlink.");
 	const files = [];
 	const skipped = [];
+	const emptyDirs = [];
 	const filePaths = new Map();
 	async function visit(file, name, depth) {
 		if (signal?.aborted) throw signal.reason ?? new Error("已取消同步");
@@ -184,10 +185,13 @@ export async function collectResourceMetaAsync(root, path, source = null, { sign
 		if (s.isSymbolicLink()) throw new Error(`Symlinks cannot be synced: ${name}`);
 		if (s.isDirectory()) {
 			const children = (await readdirAsync(file)).sort();
+			let nonEmpty = false;
 			for (const child of children) {
-				if (excluded(child)) { skipped.push(`${name}/${child}`); continue; }
-				await visit(join(file, child), `${name}/${child}`, depth + 1);
+				if (excluded(child)) { skipped.push(`${name}/${child}`); nonEmpty = true; continue; }
+				if (await visit(join(file, child), `${name}/${child}`, depth + 1)) nonEmpty = true;
 			}
+			if (!nonEmpty && depth > 0) emptyDirs.push(name);
+			return nonEmpty;
 		} else {
 			resourcePath(name);
 			if (!s.isFile() || s.size > MAX_FILE) throw new Error(`Only regular files up to 16 MiB can be synced: ${name}`);
@@ -196,6 +200,7 @@ export async function collectResourceMetaAsync(root, path, source = null, { sign
 			filePaths.set(name, file);
 			if (files.length > MAX_FILES) throw new Error(`A resource can contain at most ${MAX_FILES} files.`);
 			await yieldTick();
+			return true;
 		}
 	}
 	await visit(start, path, 0);
@@ -204,17 +209,18 @@ export async function collectResourceMetaAsync(root, path, source = null, { sign
 	files.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
 	const meta = files.map(({ path, sha256, executable }) => ({ path, sha256, executable }));
 	if (estimatedBundleBytes(path, files) > MAX_BUNDLE) throw new Error("Resource bundle exceeds 96 MiB.");
-	return { resource: { path, kind, files, hash: jsonHash(meta) }, skipped, filePaths };
+	return { resource: { path, kind, files, hash: jsonHash(meta) }, skipped, filePaths, emptyDirs };
 }
 
 async function collectExistingSkillMetaAsync(installRoot, relPath, canonicalPath, { signal } = {}) {
 	const full = checkedFile(installRoot, relPath);
 	if (!existsSync(full)) return null;
 	if (existsSync(join(full, "SKILL.md"))) {
-		const { resource, filePaths } = await collectResourceMetaAsync(installRoot, canonicalPath, full, { signal });
-		return { resource, filePaths };
+		const { resource, filePaths, emptyDirs } = await collectResourceMetaAsync(installRoot, canonicalPath, full, { signal });
+		return { resource, filePaths, emptyDirs };
 	}
 	const files = [];
+	const emptyDirs = [];
 	const filePaths = new Map();
 	async function walk(at, logical, depth) {
 		if (signal?.aborted) throw signal.reason ?? new Error("已取消同步");
@@ -222,22 +228,28 @@ async function collectExistingSkillMetaAsync(installRoot, relPath, canonicalPath
 		const s = await lstatAsync(at);
 		if (s.isSymbolicLink()) throw new Error(`Symlinks cannot be synced: ${logical}`);
 		if (s.isDirectory()) {
+			let nonEmpty = false;
 			for (const child of (await readdirAsync(at)).sort()) {
-				if (excluded(child)) continue;
-				await walk(join(at, child), `${logical}/${child}`, depth + 1);
+				if (excluded(child)) { nonEmpty = true; continue; }
+				if (await walk(join(at, child), `${logical}/${child}`, depth + 1)) nonEmpty = true;
 			}
+			if (!nonEmpty && depth > 0) emptyDirs.push(logical);
+			return nonEmpty;
 		} else if (s.isFile() && s.size <= MAX_FILE) {
 			const bytes = await readFileAsync(at);
 			files.push({ path: logical, sha256: hash(bytes), executable: !!(s.mode & 0o111), bytes: bytes.length });
 			filePaths.set(logical, at);
 			await yieldTick();
+			return true;
 		}
+		return true;
 	}
 	await walk(full, canonicalPath, 0);
 	files.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
 	return {
 		resource: { path: canonicalPath, kind: "skill", files, hash: `incomplete:${jsonHash(files.map((f) => [f.path, f.sha256]))}` },
 		filePaths,
+		emptyDirs,
 	};
 }
 
@@ -584,6 +596,7 @@ const decodeUtf8Text = (buf) => {
  * Preserves changes to different files AND non-overlapping line edits in the same UTF-8 text file.
  */
 export async function mergeSkill3(baseMeta, localMeta, remoteMeta, { readLocal, fetchRemoteBlob } = {}) {
+	const hasBase = Boolean(baseMeta && Array.isArray(baseMeta.files));
 	const baseMap = new Map((baseMeta?.files ?? []).map((f) => [f.path, f]));
 	const localMap = new Map((localMeta?.files ?? []).map((f) => [f.path, f]));
 	const remoteMap = new Map((remoteMeta?.files ?? []).map((f) => [f.path, f]));
@@ -609,22 +622,22 @@ export async function mergeSkill3(baseMeta, localMeta, remoteMeta, { readLocal, 
 		}
 		if (!L && !R) continue;
 
-		if (sameFileMeta(L, B) || (!L && !B)) {
+		if (hasBase && (sameFileMeta(L, B) || (!L && !B))) {
 			// Only remote changed / added / deleted.
 			if (R) { files.push(R); takeRemote.push(p); }
 			else { deleteRemote.push(p); }
 			continue;
 		}
-		if (sameFileMeta(R, B) || (!R && !B)) {
+		if (hasBase && (sameFileMeta(R, B) || (!R && !B))) {
 			// Only local changed / added / deleted.
 			if (L) { files.push(L); keepLocal.push(p); }
 			else { deleteLocal.push(p); }
 			continue;
 		}
 
-		// Both sides changed this path differently.
+		// Both sides changed this path differently, or no common base is known.
 		if (!L || !R) {
-			conflicts.push({ path: p, kind: "modify-delete", local: L, remote: R });
+			conflicts.push({ path: p, kind: hasBase ? "modify-delete" : "no-base", local: L, remote: R });
 			if (L) files.push(L);
 			continue;
 		}
@@ -742,6 +755,33 @@ function acquireLock(dir) {
 	return lock;
 }
 
+function skillContainerStop(root, relPath) {
+	const parts = String(relPath ?? "").split("/").filter(Boolean);
+	if (parts[0] === "skills" && parts.length >= 2) return resolve(root, "skills");
+	if ((parts[0] === ".ferry" || parts[0] === ".claude") && parts[1] === "skills" && parts.length >= 3) {
+		return resolve(root, parts[0], "skills");
+	}
+	return resolve(root);
+}
+
+function pruneEmptyDirs(dir, stopDir) {
+	if (!existsSync(dir)) return;
+	let s;
+	try { s = lstatSync(dir); } catch { return; }
+	if (!s.isDirectory() || s.isSymbolicLink()) return;
+	let entries;
+	try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+	for (const entry of entries) {
+		if (entry.isDirectory() && !entry.isSymbolicLink()) {
+			pruneEmptyDirs(join(dir, entry.name), stopDir);
+		}
+	}
+	if (resolve(dir) === resolve(stopDir)) return;
+	try {
+		if (readdirSync(dir).length === 0) rmdirSync(dir);
+	} catch { /* ignore non-empty or concurrent changes */ }
+}
+
 function writeFiles(root, files, remove) {
 	for (const path of remove) {
 		const file = checkedFile(root, path);
@@ -764,6 +804,19 @@ function writeFiles(root, files, remove) {
 			renameSync(tmp, file);
 			if (process.platform !== "win32") chmodSync(file, f.executable ? 0o700 : 0o600);
 		} finally { rmSync(tmp, { force: true }); }
+	}
+	const rootAbs = resolve(root);
+	for (const path of remove) {
+		const stop = skillContainerStop(root, path);
+		let cur = dirname(checkedFile(root, path));
+		while (resolve(cur) !== stop && resolve(cur) !== rootAbs && resolve(cur) !== dirname(resolve(cur))) {
+			try {
+				if (!existsSync(cur) || lstatSync(cur).isSymbolicLink() || !lstatSync(cur).isDirectory()) break;
+				if (readdirSync(cur).length > 0) break;
+				rmdirSync(cur);
+			} catch { break; }
+			cur = dirname(cur);
+		}
 	}
 }
 
@@ -825,8 +878,17 @@ export function applyPull(root, dir, before, after, state) {
 	};
 	const changedBefore = oldFiles.filter((f) => writeSet.has(f.path) || removeSet.has(f.path)).map(readOld);
 	const journal = { id: id(), before: changedBefore, after: toWrite };
+	const touchedPaths = [...new Set([...before, ...after].map((r) => r?.path).filter(Boolean))];
+	const cleanupEmpty = () => {
+		for (const rel of touchedPaths) {
+			try {
+				pruneEmptyDirs(checkedFile(root, rel), skillContainerStop(root, rel));
+			} catch { /* ignore invalid or already removed paths */ }
+		}
+	};
 
 	if (!toWrite.length && !toRemove.length) {
+		cleanupEmpty();
 		atomicJson(join(dir, "state.json"), { ...state, transaction: journal.id });
 		return;
 	}
@@ -835,6 +897,7 @@ export function applyPull(root, dir, before, after, state) {
 	atomicJson(join(dir, "pending.json"), journal);
 	try {
 		writeFiles(root, toWrite, toRemove);
+		cleanupEmpty();
 		atomicJson(join(dir, "state.json"), { ...state, transaction: journal.id });
 		rmSync(join(dir, "pending.json"));
 	} catch (e) {
@@ -1227,23 +1290,34 @@ export function createResources(cfg) {
 					return bound.cancelled || bound.needsBinding ? bound : { bound: bound.project };
 				}
 
+				const deletedMapByName = (headObj) => new Map((headObj?.deleted ?? []).map((d) => [basename(d.path), d]));
+				const deletedMapByPath = (headObj) => new Map((headObj?.deleted ?? []).map((d) => [d.path, d]));
+
 				if (action === "status") {
 					const globalProj = projects.find(isGlobalProject) ?? null;
 					const { globalHead, localGlobal, localProject, boundSummary } = await runWithProgress(ctx.ui, "正在检查本机与服务端 Skill 状态...", async ({ update, signal: opSig }) => {
 						const gHead = globalProj ? await client.api(`projects/${globalProj.id}`, undefined, opSig) : { revision: 0, resources: [] };
 						const sSkills = gHead.resources.filter((r) => r.kind === "skill");
 						const sByName = new Map(sSkills.map((r) => [basename(r.path), r]));
+						const gDeletedByName = deletedMapByName(gHead);
 						const gList = [];
 						const pList = [];
 						for (let i = 0; i < localList.length; i++) {
 							const item = localList[i];
 							update({ current: i, total: localList.length, detail: `扫描 ${item.name} (${i + 1}/${localList.length})` });
-							const { resource: res } = await collectResourceMetaAsync(root, item.path, item.source, { signal: opSig });
+							const { resource: res, emptyDirs } = await collectResourceMetaAsync(root, item.path, item.source, { signal: opSig });
 							const remote = sByName.get(item.name);
-							const statusLabel = !remote ? "未上传到全局库" : remote.hash === res.hash ? "与全局库一致" : "与全局库有差异";
+							const trackedInGlobal = item.scope === "global" && Boolean(globalState.bases[`.ferry/skills/${item.name}`]);
+							const deletedInfo = !remote ? (gDeletedByName.get(item.name) ?? (trackedInGlobal ? { path: `.ferry/skills/${item.name}`, last_hash: globalState.bases[`.ferry/skills/${item.name}`] } : null)) : null;
+							const statusLabel = !remote
+								? (deletedInfo ? "服务端已删除（运行 /sync install 可清理本机）" : "未上传到全局库")
+								: remote.hash === res.hash
+									? (emptyDirs.length ? "与全局库一致（含残留空目录，运行 /sync install 可清理）" : "与全局库一致")
+									: "与全局库有差异";
 							const entry = {
 								name: item.name, selector: item.label, scope: item.scope, origin: item.origin,
 								local: res.hash, server: remote?.hash ?? null,
+								serverDeleted: Boolean(deletedInfo), emptyDirs,
 								summary: summarizeSkillFiles(res.files, item.path), status: statusLabel,
 							};
 							if (item.scope === "global") gList.push(entry);
@@ -1272,10 +1346,11 @@ export function createResources(cfg) {
 						const ver = r.ver ?? 1;
 						const g = localGlobal.find((x) => x.name === name);
 						const p = localProject.find((x) => x.name === name);
-						const stateNote = g ? (g.local === r.hash ? "本机全局已是最新" : "本机全局可更新")
-							: p ? (p.local === r.hash ? "当前项目已是最新" : "当前项目有差异") : "本机未安装";
+						const stateNote = g ? (g.local === r.hash ? (g.emptyDirs?.length ? "本机全局有残留空目录可清理" : "本机全局已是最新") : "本机全局可更新")
+							: p ? (p.local === r.hash ? (p.emptyDirs?.length ? "当前项目有残留空目录可清理" : "当前项目已是最新") : "当前项目有差异") : "本机未安装";
 						return { name, ver, path: r.path, hash: r.hash, summary: summarizeSkillFiles(r.files, r.path), status: stateNote, installed: localNames.has(name) };
 					});
+					const deletedLocal = [...localGlobal, ...localProject].filter((x) => x.serverDeleted);
 
 					const lines = [
 						"Skill 同步概览",
@@ -1284,6 +1359,7 @@ export function createResources(cfg) {
 						...localGlobal.map((x) => `  - ${x.name}：${x.status} · ${x.summary}`),
 						`当前项目 (${join(root, ".ferry", "skills")})：${localProject.length ? `${localProject.length} 个` : "暂无"}`,
 						...localProject.map((x) => `  - ${x.name}：${x.status} · ${x.summary}`),
+						...(deletedLocal.length ? [`服务端已删除但本机仍残留：${deletedLocal.map((x) => x.name).join(", ")}（运行 /sync install 可清理）`] : []),
 						`服务端全局 Skill 库：${serverEntries.length ? `${serverEntries.length} 个（单个 Skill 独立版本）` : "暂无"}`,
 						...serverEntries.map((x) => `  - ${x.name} (v${x.ver})：${x.status} · ${x.summary}`),
 						...(boundSummary ? [`关联项目空间 ${boundSummary.project.name}：${boundSummary.resources.length} 个 Skill`] : []),
@@ -1295,6 +1371,7 @@ export function createResources(cfg) {
 						revision: globalHead.revision,
 						localGlobal,
 						localProject,
+						deletedLocal: deletedLocal.map((x) => ({ name: x.name, scope: x.scope, selector: x.selector })),
 						resources: serverEntries,
 						boundProject: boundSummary,
 						summaryText: lines.join("\n"),
@@ -1364,15 +1441,21 @@ export function createResources(cfg) {
 				const selected = isInstall && revision !== undefined && serverBucket
 					? await client.api(`projects/${serverBucket.id}?revision=${revision}`, undefined, signal) : head;
 				const remoteSkills = selected.resources.filter((r) => r.kind === "skill");
+				const emptyServerResult = {
+					message: chosenScope === "global"
+						? "服务端全局 Skill 库还没有任何 Skill。请先在已有 Skill 的电脑上运行 /sync upload 上传。"
+						: `服务端项目 ${serverBucket?.name ?? ""} 中还没有任何 Skill。`,
+					resources: [],
+				};
+				const hasPotentialDeletedCleanup = Boolean(
+					isInstall && serverBucket && revision === undefined
+					&& ((head.deleted?.length ?? 0) > 0
+						|| Object.values(globalState.bases).some(Boolean)
+						|| Object.values(projectState.bases).some(Boolean))
+				);
 
-				if ((isInstall || action === "delete") && !remoteSkills.length) {
-					return {
-						message: chosenScope === "global"
-							? "服务端全局 Skill 库还没有任何 Skill。请先在已有 Skill 的电脑上运行 /sync upload 上传。"
-							: `服务端项目 ${serverBucket?.name ?? ""} 中还没有任何 Skill。`,
-						resources: [],
-					};
-				}
+				if (action === "delete" && !remoteSkills.length) return emptyServerResult;
+				if (isInstall && !remoteSkills.length && !hasPotentialDeletedCleanup) return emptyServerResult;
 
 				let installTarget = target;
 				if (isInstall && !installTarget) {
@@ -1391,6 +1474,11 @@ export function createResources(cfg) {
 						installTarget = chosenScope === "project" ? "project" : "global";
 					}
 				}
+
+				const activeState = (isInstall ? installTarget : chosenScope) === "global" ? globalState : projectState;
+				const activeDir = (isInstall ? installTarget : chosenScope) === "global" ? globalDir : projectDir;
+				const headDeletedByPath = deletedMapByPath(head);
+				const headDeletedByName = deletedMapByName(head);
 
 				// Cross-directory local blob cache so unchanged large files in global/project skills are reused without re-downloading.
 				const crossLocalBlobs = new Map();
@@ -1415,17 +1503,41 @@ export function createResources(cfg) {
 							const { resource: res, skipped: sk, filePaths } = await collectResourceMetaAsync(root, serverPath, item.source ?? checkedFile(root, item.path), { signal: opSig });
 							registerLocalBlobs(res, filePaths);
 							const remote = head.resources.find((r) => r.path === serverPath) ?? null;
-							const badge = !remote ? "未上传" : remote.hash === res.hash ? "已是最新" : "本地有更新";
+							const delInfo = !remote
+								? (headDeletedByPath.get(serverPath)
+									?? (chosenScope === "global" ? headDeletedByName.get(item.name) : null)
+									?? (activeState.bases[serverPath] ? { path: serverPath, last_hash: activeState.bases[serverPath] } : null))
+								: null;
+							const serverDeleted = Boolean(delInfo);
+							let localBehind = Boolean(remote && remote.hash !== res.hash && activeState.bases[serverPath] === res.hash);
+							if (remote && remote.hash !== res.hash && !localBehind && serverBucket && /^[a-f0-9]{64}$/.test(res.hash)) {
+								const q = new URLSearchParams({ path: serverPath, meta: "1", local_hash: res.hash });
+								const r = await client.api(`projects/${serverBucket.id}?${q}`, undefined, opSig).catch(() => null);
+								if (r?.local_is_ancestor === true) localBehind = true;
+							}
+							const badge = !remote
+								? (serverDeleted ? "服务端已删除（本机残留）" : "未上传")
+								: remote.hash === res.hash ? "已是最新"
+									: localBehind ? "本机落后于服务端（请先 /sync install）" : "本地有更新";
 							const destRoot = item.scope === "global" ? FERRY_HOME : root;
 							const destPath = item.scope === "global" ? `skills/${item.name}` : item.path;
-							list.push({ ...item, path: serverPath, destRoot, destPath, collected: res, filePaths, skipped: sk, remote, badge, summary: summarizeSkillFiles(res.files, serverPath) });
+							list.push({ ...item, path: serverPath, destRoot, destPath, collected: res, filePaths, skipped: sk, remote, serverDeleted, localBehind, badge, summary: summarizeSkillFiles(res.files, serverPath) });
 						}
 						return list;
 					}, { signal });
 
 					if (all) {
-						choices = collected.filter((c) => !c.remote || c.remote.hash !== c.collected.hash);
-						if (!choices.length) return { message: "本机所有已读取的 Skill 均与服务端一致，无需上传。", resources: [] };
+						choices = collected.filter((c) => !c.serverDeleted && !c.localBehind && (!c.remote || c.remote.hash !== c.collected.hash));
+						if (!choices.length) {
+							const hasDel = collected.some((c) => c.serverDeleted);
+							const hasBehind = collected.some((c) => c.localBehind);
+							return {
+								message: (hasDel || hasBehind)
+									? `本机没有可上传的新改动（${[hasBehind ? "存在落后于服务端的 Skill" : "", hasDel ? "存在服务端已删除的本机残留 Skill" : ""].filter(Boolean).join("，")}，请先运行 /sync install 更新或清理）。`
+									: "本机所有已读取的 Skill 均与服务端一致，无需上传。",
+								resources: [],
+							};
+						}
 					} else if (selectors.length) {
 						for (const s of selectors) {
 							const exact = collected.find((r) => r.label === s);
@@ -1455,7 +1567,7 @@ export function createResources(cfg) {
 							};
 						}
 						if (!ctx.hasUI) return { choose: collected.map((r) => r.label) };
-						const changedIndices = collected.flatMap((c, i) => (!c.remote || c.remote.hash !== c.collected.hash) ? [i] : []);
+						const changedIndices = collected.flatMap((c, i) => (!c.serverDeleted && !c.localBehind && (!c.remote || c.remote.hash !== c.collected.hash)) ? [i] : []);
 						const allLabel = changedIndices.length >= 2 ? `全部上传有变化的 Skill（共 ${changedIndices.length} 个）` : null;
 						const itemLabels = collected.map((c) => `${c.name} [${c.origin}] · ${c.badge} · ${c.summary}`);
 						const header = `本机已读取 ${collected.length} 个自定义 Skill${builtins.length ? `（内置 ${builtins.join(", ")} 无需同步）` : ""} — 空格勾选指定多个，回车确认：`;
@@ -1484,18 +1596,70 @@ export function createResources(cfg) {
 								}
 							}
 							const loc = existing?.resource ?? null;
-							const badge = action === "delete" ? "服务端现有" : !loc ? "未安装" : loc.hash === r.hash ? "已是最新" : "有更新可同步";
+							const emptyDirs = existing?.emptyDirs ?? [];
+							const badge = action === "delete" ? "服务端现有"
+								: !loc ? "未安装"
+									: loc.hash !== r.hash ? "有更新可同步"
+										: emptyDirs.length ? "有空目录待清理" : "已是最新";
 							list.push({
 								name, path: r.path, label: r.path, destPath, destRoot,
-								localBefore: loc, filePaths: existing?.filePaths ?? new Map(),
-								remoteMeta: r, badge, summary: summarizeSkillFiles(r.files, r.path),
+								localBefore: loc, filePaths: existing?.filePaths ?? new Map(), emptyDirs,
+								remoteMeta: r, serverDeleted: false, badge, summary: summarizeSkillFiles(r.files, r.path),
 							});
+						}
+						// Detect local skills that were deleted on the server (so /sync install can clean them up).
+						if (isInstall && revision === undefined) {
+							const destRoot = installTarget === "global" ? FERRY_HOME : root;
+							const prefixes = installTarget === "global" ? ["skills"] : [".ferry/skills", ".claude/skills"];
+							const remoteNames = new Set(remoteSkills.map((r) => basename(r.path)));
+							const seenDeleted = new Set();
+							for (const prefix of prefixes) {
+								const containerDir = join(destRoot, prefix);
+								if (!existsSync(containerDir)) continue;
+								for (const name of readdirSync(containerDir).sort()) {
+									if (excluded(name) || remoteNames.has(name)) continue;
+									const full = join(containerDir, name);
+									let st;
+									try { st = lstatSync(full); } catch { continue; }
+									if (!st.isDirectory() || st.isSymbolicLink()) continue;
+									if (!existsSync(join(full, "SKILL.md"))) continue;
+									const destPath = `${prefix}/${name}`;
+									const canonicalPath = chosenScope === "global" ? `.ferry/skills/${name}` : destPath;
+									if (seenDeleted.has(canonicalPath.toLowerCase())) continue;
+									const baseKey = installTarget === "project" ? (chosenScope === "global" ? `.ferry/skills/${name}` : destPath) : canonicalPath;
+									const delInfo = headDeletedByPath.get(canonicalPath)
+										?? (chosenScope === "global" ? headDeletedByName.get(name) : null)
+										?? null;
+									const trackedBase = activeState.bases[baseKey] ?? null;
+									if (!delInfo && !trackedBase) continue;
+									const existing = await collectExistingSkillMetaAsync(destRoot, destPath, canonicalPath, { signal: opSig }).catch(() => null);
+									if (!existing?.resource) continue;
+									seenDeleted.add(canonicalPath.toLowerCase());
+									registerLocalBlobs(existing.resource, existing.filePaths);
+									list.push({
+										name, path: canonicalPath, label: canonicalPath, destPath, destRoot,
+										localBefore: existing.resource, filePaths: existing.filePaths, emptyDirs: existing.emptyDirs ?? [],
+										remoteMeta: null, serverDeleted: true,
+										deletedLastHash: delInfo?.last_hash ?? null,
+										deletedLastRev: delInfo?.last_rev ?? null,
+										badge: "服务端已删除（勾选可从本机清理）",
+										summary: summarizeSkillFiles(existing.resource.files, canonicalPath),
+									});
+								}
+							}
 						}
 						return list;
 					}, { signal });
 
+					if (!inspected.length) return emptyServerResult;
+					const needsInstallAction = (c) => Boolean(
+						c.serverDeleted || !c.localBefore || !c.remoteMeta
+						|| c.localBefore.hash !== c.remoteMeta.hash
+						|| (c.emptyDirs?.length ?? 0) > 0
+					);
+
 					if (all && isInstall) {
-						choices = inspected.filter((c) => !c.localBefore || c.localBefore.hash !== c.remoteMeta.hash);
+						choices = inspected.filter(needsInstallAction);
 						if (!choices.length) choices = inspected;
 					} else if (selectors.length) {
 						choices = selectors.map((s) => {
@@ -1505,11 +1669,16 @@ export function createResources(cfg) {
 						});
 					} else {
 						if (!ctx.hasUI) return { choose: inspected.map((r) => r.label) };
-						const outdatedIndices = isInstall ? inspected.flatMap((c, i) => (!c.localBefore || c.localBefore.hash !== c.remoteMeta.hash) ? [i] : []) : [];
-						const allLabel = outdatedIndices.length >= 2 ? `全部安装/更新有变化的 Skill（共 ${outdatedIndices.length} 个）` : null;
-						const itemLabels = inspected.map((c) => `${c.name} (v${c.remoteMeta.ver ?? 1}) · ${c.badge} · ${c.summary}`);
+						const outdatedIndices = isInstall ? inspected.flatMap((c, i) => needsInstallAction(c) ? [i] : []) : [];
+						const deletedCount = inspected.filter((c) => c.serverDeleted).length;
+						const allLabel = outdatedIndices.length >= 2
+							? `全部同步有变化的 Skill（共 ${outdatedIndices.length} 个${deletedCount ? `，含 ${deletedCount} 个服务端已删清理` : ""}）`
+							: null;
+						const itemLabels = inspected.map((c) => c.serverDeleted
+							? `${c.name} [已删除] · ${c.badge} · ${c.summary}`
+							: `${c.name} (v${c.remoteMeta.ver ?? 1}) · ${c.badge} · ${c.summary}`);
 						const title = isInstall
-							? `服务端 [${serverBucket.name}] 共有 ${inspected.length} 个 Skill — 空格勾选指定多个，回车安装到${installTarget === "global" ? "本机全局 (~/.ferry/skills)" : "当前项目 (.ferry/skills)"}：`
+							? `服务端 [${serverBucket.name}] ${remoteSkills.length} 个 Skill${deletedCount ? ` + 本机 ${deletedCount} 个服务端已删残留` : ""} — 空格勾选指定多个，回车同步到${installTarget === "global" ? "本机全局 (~/.ferry/skills)" : "当前项目 (.ferry/skills)"}：`
 							: `选择要从服务端 [${serverBucket.name}] 删除的 Skill（可空格勾选多个，历史版本仍会保留）：`;
 						const pickedIdx = await multiSelectDialog(ctx.ui, title, itemLabels, { allIndices: outdatedIndices, allLabel, signal });
 						if (!pickedIdx?.length) return { cancelled: true };
@@ -1518,9 +1687,6 @@ export function createResources(cfg) {
 				}
 
 				if (new Set(choices.map((r) => r.path.toLowerCase())).size !== choices.length) throw new Error("Choose each destination only once.");
-
-				const activeState = (isInstall ? installTarget : chosenScope) === "global" ? globalState : projectState;
-				const activeDir = (isInstall ? installTarget : chosenScope) === "global" ? globalDir : projectDir;
 
 				// Plan each skill using metadata + optional 3-way merge when both local and server diverged.
 				const remoteBlobMemo = new Map();
@@ -1538,48 +1704,87 @@ export function createResources(cfg) {
 						update({ current: i, total: choices.length, detail: `分析 ${choice.name ?? basename(choice.path)} (${i + 1}/${choices.length})` });
 						const localMeta = action === "upload" ? choice.collected : (choice.localBefore ?? null);
 						const localFilePaths = choice.filePaths ?? new Map();
-						const serverMeta = isInstall ? choice.remoteMeta : (head.resources.find((r) => r.path === choice.path) ?? null);
+						const serverMeta = choice.serverDeleted ? null : (isInstall ? choice.remoteMeta : (head.resources.find((r) => r.path === choice.path) ?? null));
 						const baseKey = isInstall && installTarget === "project" ? (chosenScope === "global" ? `.ferry/skills/${basename(choice.path)}` : choice.path) : choice.path;
 						const baseHash = activeState.bases[baseKey] ?? null;
 						let baseSnap = activeState.baseSnapshots?.[baseKey] ?? null;
-						const diverged = action !== "delete" && Boolean(localMeta && serverMeta
+						const localBehindOnUpload = action === "upload" && Boolean(localMeta && serverMeta
 							&& localMeta.hash !== serverMeta.hash
-							&& localMeta.hash !== baseHash
-							&& serverMeta.hash !== baseHash);
+							&& (choice.localBehind || localMeta.hash === baseHash));
+						let diverged = action !== "delete" && !choice.serverDeleted && Boolean(localMeta && serverMeta
+							&& localMeta.hash !== serverMeta.hash
+							&& (localBehindOnUpload || (localMeta.hash !== baseHash && serverMeta.hash !== baseHash)));
+
+						let deletedLocalModified = false;
+						if (choice.serverDeleted && localMeta) {
+							const matchesKnown = (baseHash && localMeta.hash === baseHash)
+								|| (choice.deletedLastHash && localMeta.hash === choice.deletedLastHash);
+							if (!matchesKnown && serverBucket && /^[a-f0-9]{64}$/.test(localMeta.hash)) {
+								const q = new URLSearchParams({ path: choice.path, meta: "1", local_hash: localMeta.hash });
+								if (choice.deletedLastRev) q.set("revision", String(choice.deletedLastRev));
+								const r = await client.api(`projects/${serverBucket.id}?${q}`, undefined, opSig).catch(() => null);
+								deletedLocalModified = r?.local_is_ancestor !== true;
+							} else {
+								deletedLocalModified = !matchesKnown;
+							}
+						}
 
 						let merge = null;
 						if (diverged) {
-							if (baseHash && (!baseSnap || baseSnap.hash !== baseHash) && serverBucket) {
-								const q = new URLSearchParams({ path: choice.path, base_hash: baseHash, meta: "1" });
+							let localIsAncestor = localBehindOnUpload;
+							const needBaseLookup = Boolean(baseHash && (!baseSnap || baseSnap.hash !== baseHash));
+							if (serverBucket && !localBehindOnUpload) {
+								const q = new URLSearchParams({ path: choice.path, meta: "1" });
+								if (needBaseLookup) q.set("base_hash", baseHash);
+								if (localMeta?.hash && /^[a-f0-9]{64}$/.test(localMeta.hash)) q.set("local_hash", localMeta.hash);
+								if (isInstall && revision !== undefined) q.set("revision", String(revision));
 								const r = await client.api(`projects/${serverBucket.id}?${q}`, undefined, opSig).catch(() => null);
 								if (r?.base_resource) baseSnap = r.base_resource;
+								if (r?.local_is_ancestor === true) localIsAncestor = true;
 							}
-							const readLocal = async (f) => {
-								if (typeof f.data === "string") return Buffer.from(f.data, "base64");
-								const disk = localFilePaths.get(f.path);
-								return disk ? readFileAsync(disk) : null;
-							};
-							const fetchBlob = async (sha) => {
-								const inlineFile = serverMeta.files?.find((f) => f.sha256 === sha && typeof f.data === "string");
-								if (inlineFile) return Buffer.from(inlineFile.data, "base64");
-								return fetchRemoteBlobCached(sha, opSig).catch(() => null);
-							};
-							merge = await mergeSkill3(baseSnap, localMeta, serverMeta, { readLocal, fetchRemoteBlob: fetchBlob });
-							// Preserve explicit conflict when a remote snapshot hash changed without per-file metadata diffs.
-							if (!merge.conflicts.length && !merge.takeRemote.length && !merge.deleteRemote.length
-								&& !merge.autoMerged.length && merge.resource.hash === localMeta.hash && localMeta.hash !== serverMeta.hash) {
-								merge.conflicts.push({ path: choice.path, kind: "hash-mismatch" });
+							if (localIsAncestor && isInstall) {
+								// Local matches an older server revision (e.g. unpacked via /sync web or missing state.json): fast-forward cleanly.
+								diverged = false;
+							} else if (localIsAncestor && action === "upload") {
+								// Local is an older server revision: warn instead of silently overwriting newer server edits.
+								merge = {
+									resource: localMeta,
+									keepLocal: [],
+									takeRemote: [],
+									deleteLocal: [],
+									deleteRemote: [],
+									autoMerged: [],
+									conflicts: [{ path: choice.path, kind: "local-behind" }],
+								};
+							} else {
+								const readLocal = async (f) => {
+									if (typeof f.data === "string") return Buffer.from(f.data, "base64");
+									const disk = localFilePaths.get(f.path);
+									return disk ? readFileAsync(disk) : null;
+								};
+								const fetchBlob = async (sha) => {
+									const inlineFile = serverMeta.files?.find((f) => f.sha256 === sha && typeof f.data === "string");
+									if (inlineFile) return Buffer.from(inlineFile.data, "base64");
+									return fetchRemoteBlobCached(sha, opSig).catch(() => null);
+								};
+								merge = await mergeSkill3(baseSnap, localMeta, serverMeta, { readLocal, fetchRemoteBlob: fetchBlob });
+								// Preserve explicit conflict when a remote snapshot hash changed without per-file metadata diffs.
+								if (!merge.conflicts.length && !merge.takeRemote.length && !merge.deleteRemote.length
+									&& !merge.autoMerged.length && merge.resource.hash === localMeta.hash && localMeta.hash !== serverMeta.hash) {
+									merge.conflicts.push({ path: choice.path, kind: "hash-mismatch" });
+								}
 							}
 						}
 						outPlans.push({
 							choice, localMeta, localFilePaths, serverMeta, baseKey, baseHash, baseSnap,
-							diverged, merge, skipped: choice.skipped ?? [],
+							diverged, merge, deletedLocalModified, emptyDirs: choice.emptyDirs ?? [], skipped: choice.skipped ?? [],
 						});
 					}
 
 					let serverShas = null;
 					if (serverBucket && (action === "upload" || outPlans.some((p) => p.diverged && !p.merge?.conflicts.length))) {
 						const allUploadShas = outPlans.flatMap((p) => {
+							if (p.choice.serverDeleted) return [];
 							const src = p.diverged && !p.merge?.conflicts.length ? p.merge.resource : p.localMeta;
 							return (src?.files ?? []).map((f) => f.sha256);
 						});
@@ -1602,6 +1807,14 @@ export function createResources(cfg) {
 
 				for (const p of plans) {
 					const skillName = basename(p.choice.path);
+					if (p.choice.serverDeleted) {
+						summaries.push(`${skillName}（服务端已删除，将从本机清理）：${summarizeSkillFiles(p.localMeta?.files ?? [], p.choice.path)}`);
+						preview.push(...changes(p.localMeta, null));
+						if (p.deletedLocalModified) {
+							conflictLines.push(`! ${p.choice.path}（服务端已删除，但本机有未同步修改，清理前会自动备份）`);
+						}
+						continue;
+					}
 					const displayRes = action === "delete" ? p.serverMeta : (p.diverged && p.merge && !p.merge.conflicts.length ? p.merge.resource : (isInstall ? p.serverMeta : p.localMeta));
 					if (displayRes) {
 						summaries.push(`${skillName}：${summarizeSkillFiles(displayRes.files, p.choice.path)}`);
@@ -1614,7 +1827,11 @@ export function createResources(cfg) {
 								const why = c.kind === "text" ? `同位置文本冲突 ${c.conflicts} 处`
 									: c.kind === "binary" ? "二进制文件两边都有修改"
 										: c.kind === "modify-delete" ? "一边修改、另一边删除"
-											: "服务端与本机同时修改";
+											: c.kind === "local-behind" ? "本机版本落后于服务端（请先运行 /sync install 更新）"
+												: c.kind === "no-base" ? (c.local && !c.remote
+													? "本机有此文件、服务端无（缺少共同基线，无法判断是本机新增还是服务端已删）"
+													: "服务端有此文件、本机无（缺少共同基线，无法判断是服务端新增还是本机已删）")
+													: "服务端与本机同时修改";
 								conflictLines.push(`! ${c.path}（${why}）`);
 							}
 						}
@@ -1627,6 +1844,9 @@ export function createResources(cfg) {
 					} else {
 						preview.push(...(action === "upload" ? changes(p.serverMeta, p.localMeta)
 							: action === "delete" ? changes(p.serverMeta, null) : changes(p.localMeta, p.serverMeta)));
+					}
+					if (isInstall && p.emptyDirs?.length) {
+						for (const ed of p.emptyDirs) preview.push(`- ${ed}/（清理残留空目录）`);
 					}
 
 					// Calculate actual bytes needing network transfer (excluding files already present on target side).
@@ -1649,16 +1869,18 @@ export function createResources(cfg) {
 					}
 				}
 
+				const hasServerDeleted = plans.some((p) => p.choice.serverDeleted);
+				const hasDeletedConflict = plans.some((p) => p.deletedLocalModified);
 				const hasCleanMerge = plans.some((p) => p.diverged && p.merge && !p.merge.conflicts.length);
 				const hasTrueConflict = plans.some((p) => p.diverged && p.merge && p.merge.conflicts.length > 0);
-				const allConflictsText = hasTrueConflict && plans.every((p) => !p.diverged || p.merge.conflicts.every((c) => c.kind === "text"));
+				const allConflictsText = hasTrueConflict && !hasDeletedConflict && plans.every((p) => !p.diverged || p.merge.conflicts.every((c) => c.kind === "text"));
 
 				const revNote = chosenScope === "global" && revision === undefined ? "" : ` (r${revision ?? head.revision})`;
 				const destDesc = action === "upload"
 					? `上传到服务端 [${serverBucket.name}]${revNote}`
 					: action === "delete"
 						? `从服务端 [${serverBucket.name}] 删除${revNote}`
-						: `从服务端 [${serverBucket.name}]${revNote} 安装到${installTarget === "global" ? `本机全局 (${join(FERRY_HOME, "skills")})` : `当前项目 (${join(root, ".ferry", "skills")})`}`;
+						: `从服务端 [${serverBucket.name}]${revNote} 同步到${installTarget === "global" ? `本机全局 (${join(FERRY_HOME, "skills")})` : `当前项目 (${join(root, ".ferry", "skills")})`}`;
 				const transferLine = action === "delete"
 					? ""
 					: action === "upload"
@@ -1676,8 +1898,10 @@ export function createResources(cfg) {
 					(action === "delete"
 						? `需确认覆盖或删除\n${plans.map((p) => p.choice.path).join("\n")}\n`
 						: conflictLines.length
-							? `需确认覆盖或删除（发现同位置冲突）\n${conflictLines.join("\n")}\n`
-							: "");
+							? `需确认覆盖或删除（发现冲突或本机未同步修改）\n${conflictLines.join("\n")}\n`
+							: hasServerDeleted
+								? `将从本机清理服务端已删除的 Skill（自动保留 local.md 等私有文件并先备份）：\n${plans.filter((p) => p.choice.serverDeleted).map((p) => `  - ${p.choice.destPath}`).join("\n")}\n`
+								: "");
 
 				const OPT_SYNC = "确认同步";
 				const OPT_OVERRIDE = "确认覆盖或删除";
@@ -1686,11 +1910,13 @@ export function createResources(cfg) {
 				const OPT_MARKERS = "写入冲突标记到本机（合并后再上传）";
 				const actionLabels = action === "delete"
 					? [OPT_OVERRIDE]
-					: hasTrueConflict
+					: (hasTrueConflict || hasDeletedConflict)
 						? [...(allConflictsText ? [OPT_MARKERS] : []), OPT_OVERRIDE]
 						: hasCleanMerge
 							? (action === "upload" ? [OPT_MERGE_BOTH, OPT_OVERRIDE] : [OPT_MERGE_LOCAL, OPT_MERGE_BOTH, OPT_OVERRIDE])
-							: [OPT_SYNC];
+							: hasServerDeleted
+								? [OPT_OVERRIDE]
+								: [OPT_SYNC];
 
 				// On-demand text diff loader (only fetches small changed text files if user clicks "查看文本差异").
 				const loadPreviewDiff = async () => runWithProgress(ctx.ui, "正在加载文本差异...", async ({ signal: opSig }) => {
@@ -1766,6 +1992,7 @@ export function createResources(cfg) {
 					const downloaded = await runWithProgress(ctx.ui, "正在下载差异文件...", async ({ update, signal: opSig }) => {
 						const out = [];
 						for (const p of plans) {
+							if (p.choice.serverDeleted) { out.push(null); continue; }
 							const targetMeta = (mode === "merge-local" || mode === "markers") && p.diverged && p.merge
 								? p.merge.resource : p.serverMeta;
 							out.push(await downloadTarget(p, targetMeta, update, opSig));
@@ -1775,15 +2002,22 @@ export function createResources(cfg) {
 
 					const installRoot = installTarget === "global" ? FERRY_HOME : root;
 					const diskBefore = plans.map((p) => relocateResource(p.localMeta, p.choice.path, p.choice.destPath));
-					const diskAfter = plans.map((p, i) => relocateResource(downloaded[i], p.choice.path, p.choice.destPath));
+					const diskAfter = plans.map((p, i) => downloaded[i] ? relocateResource(downloaded[i], p.choice.path, p.choice.destPath) : null);
 					for (const p of plans) {
+						if (p.choice.serverDeleted) {
+							delete activeState.bases[p.baseKey];
+							delete activeState.baseSnapshots[p.baseKey];
+							continue;
+						}
 						const serverHead = head.resources.find((s) => s.path === p.choice.path) ?? p.serverMeta;
 						activeState.bases[p.baseKey] = serverHead?.hash ?? null;
 						activeState.baseSnapshots[p.baseKey] = metaSnapshot(serverHead, head.revision);
 					}
 					applyPull(installRoot, activeDir, diskBefore, diskAfter, activeState);
-					const installedDirs = plans.map((p) => join(installRoot, p.choice.destPath));
-					const onboardingHints = plans.flatMap((p, idx) => {
+					const installedPlans = plans.filter((p) => !p.choice.serverDeleted);
+					const removedPlans = plans.filter((p) => p.choice.serverDeleted);
+					const installedDirs = installedPlans.map((p) => join(installRoot, p.choice.destPath));
+					const onboardingHints = installedPlans.flatMap((p, idx) => {
 						const hint = extractSkillOnboarding(installedDirs[idx]);
 						return hint ? [{ name: p.choice.name, hint }] : [];
 					});
@@ -1791,7 +2025,10 @@ export function createResources(cfg) {
 						? plans.flatMap((p) => (p.merge?.conflicts ?? []).map((c) => c.path))
 						: [];
 					result = {
-						pulled: plans.map((p) => installTarget === "global" ? `user:${p.choice.name}` : p.choice.destPath),
+						pulled: installedPlans.map((p) => installTarget === "global" ? `user:${p.choice.name}` : p.choice.destPath),
+						removedLocal: removedPlans.map((p) => installTarget === "global" ? `user:${p.choice.name}` : p.choice.destPath),
+						installedSkillNames: installedPlans.map((p) => p.choice.name),
+						removedSkillNames: removedPlans.map((p) => p.choice.name),
 						target: installTarget,
 						installedPaths: installedDirs,
 						onboardingHints,
@@ -1809,6 +2046,10 @@ export function createResources(cfg) {
 						const preparedLocalWrite = [];
 						const preparedUpload = [];
 						for (const p of plans) {
+							if (p.choice.serverDeleted) {
+								preparedLocalWrite.push(null);
+								continue;
+							}
 							const targetMeta = p.diverged && p.merge ? p.merge.resource : (isInstall ? p.serverMeta : p.localMeta);
 							// Download any remote files missing locally.
 							const withRemote = await downloadTarget(p, targetMeta, update, opSig);
@@ -1845,18 +2086,29 @@ export function createResources(cfg) {
 						if (!byRoot.has(keyGroup)) byRoot.set(keyGroup, { root: targetRoot, dir: isGlobalDest ? globalDir : projectDir, state: isGlobalDest ? globalState : projectState, before: [], after: [] });
 						const g = byRoot.get(keyGroup);
 						g.before.push(relocateResource(p.localMeta, p.choice.path, targetRel));
-						g.after.push(relocateResource(mergedFull.preparedLocalWrite[i], p.choice.path, targetRel));
 						const bKey = isGlobalDest ? p.choice.path : targetRel;
+						if (p.choice.serverDeleted || !mergedFull.preparedLocalWrite[i]) {
+							g.after.push(null);
+							delete g.state.bases[bKey];
+							delete g.state.baseSnapshots[bKey];
+							continue;
+						}
+						g.after.push(relocateResource(mergedFull.preparedLocalWrite[i], p.choice.path, targetRel));
 						g.state.bases[bKey] = mergedFull.preparedLocalWrite[i].hash;
 						g.state.baseSnapshots[bKey] = metaSnapshot(mergedFull.preparedLocalWrite[i], mergedFull.upRes.revision);
 					}
 					for (const g of byRoot.values()) {
 						applyPull(g.root, g.dir, g.before, g.after, g.state);
 					}
+					const installedPlans = plans.filter((p) => !p.choice.serverDeleted);
+					const removedPlans = plans.filter((p) => p.choice.serverDeleted);
 					result = {
 						...mergedFull.upRes,
 						mergedBoth: true,
-						pulled: plans.map((p) => p.choice.destPath ?? p.choice.path),
+						pulled: installedPlans.map((p) => p.choice.destPath ?? p.choice.path),
+						removedLocal: removedPlans.map((p) => p.choice.destPath ?? p.choice.path),
+						installedSkillNames: installedPlans.map((p) => p.choice.name),
+						removedSkillNames: removedPlans.map((p) => p.choice.name),
 					};
 				} else {
 					// Incremental upload.
@@ -1989,17 +2241,27 @@ export function createResources(cfg) {
 					return;
 				}
 				if (result.mergedBoth) {
-					ctx.ui.notify(`已自动合并两方改动并双向同步 ${result.skillNames.join(", ")}（本机和服务端已一致）。`, "info");
+					const syncedNames = (result.installedSkillNames ?? result.skillNames).join(", ");
+					const removedNote = result.removedSkillNames?.length ? `；并从本机清理了服务端已删除的 ${result.removedSkillNames.join(", ")}` : "";
+					ctx.ui.notify(`已自动合并两方改动并双向同步 ${syncedNames}（本机和服务端已一致）${removedNote}。`, "info");
 					if (await confirmed(ctx, "Skill 文件已更新。现在重载使其在当前会话立即生效？", "立即重载")) {
 						await ctx.reload();
 					}
 					return;
 				}
-				if (result.pulled) {
+				if (result.pulled || result.removedLocal?.length) {
 					const where = result.target === "global" ? `本机全局 (${join(FERRY_HOME, "skills")})` : `当前项目 (.ferry/skills)`;
 					const hints = (result.onboardingHints ?? []).map((h) => `• [${h.name}] ${h.hint}`).join("\n");
-					const verb = result.merged ? "已合并两方改动到本地" : "已安装/更新";
-					const msg = `${verb} ${result.skillNames.join(", ")} 到${where}。` +
+					const parts = [];
+					const installedNames = result.installedSkillNames ?? (result.pulled?.length ? result.skillNames : []);
+					if (installedNames.length) {
+						const verb = result.merged ? "已合并两方改动到本地" : "已安装/更新";
+						parts.push(`${verb} ${installedNames.join(", ")} 到${where}。`);
+					}
+					if (result.removedSkillNames?.length) {
+						parts.push(`已从${where}清理服务端已删除的 Skill：${result.removedSkillNames.join(", ")}（清理前已备份，私有配置如 local.md 已保留）。`);
+					}
+					const msg = (parts.join("\n") || `已完成同步到${where}。`) +
 						(result.merged ? "\n本地已保留你的修改并合入服务端改动，需要同步回服务端时运行 /sync upload。" : "") +
 						(hints ? `\n\n首次使用提示（可选，不配置也可直接使用）：\n${hints}` : "");
 					ctx.ui.notify(msg, "info");

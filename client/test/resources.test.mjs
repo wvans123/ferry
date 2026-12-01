@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, after } from "node:test";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const temp = mkdtempSync(join(tmpdir(), "ferry-resources-"));
@@ -537,8 +537,9 @@ test("incremental upload skips server-known blobs, clean 3-way merge syncs both 
 		assert.equal(readFileSync(join(process.env.FERRY_HOME, "skills/deck/scripts/from-pc.py"), "utf8"), "print('pc')\n");
 
 		// Verify incremental backup did NOT embed unchanged 64 KB big.bin!
-		const syncDirs = readdirSync(join(process.env.FERRY_HOME, "resource-sync"));
-		const bdir = join(process.env.FERRY_HOME, "resource-sync", syncDirs[0], "backups");
+		const syncBase = join(process.env.FERRY_HOME, "resource-sync");
+		const bdir = readdirSync(syncBase).map((d) => join(syncBase, d, "backups")).find((d) => existsSync(d));
+		assert.ok(bdir, "expected a backup directory");
 		const latestBackup = readdirSync(bdir).sort().at(-1);
 		const backupJson = JSON.parse(readFileSync(join(bdir, latestBackup), "utf8"));
 		assert.ok(!backupJson.after.some((f) => f.path.endsWith("big.bin")), "unchanged big.bin must not be rewritten/backed up");
@@ -564,5 +565,197 @@ test("incremental upload skips server-known blobs, clean 3-way merge syncs both 
 		// 5. /sync web returns signed browser ZIP download URL.
 		await commands.sync.handler("web", makeCtx());
 		assert.match(notices.at(-1), /https:\/\/ferry\.test\/m\/skills\/tok123/);
+	} finally { globalThis.fetch = originalFetch; }
+});
+
+test("applyPull removes emptied nested subdirectories while preserving local.md and non-empty dirs", () => {
+	const root = project("prune-empty"), dir = join(temp, "prune-empty-state");
+	skill(root, "v1", "hw-ppt");
+	file(root, ".ferry/skills/hw-ppt/references/patent-samples/a.png", Buffer.from([1, 2, 3]));
+	file(root, ".ferry/skills/hw-ppt/references/samples/sub/b.png", Buffer.from([4, 5, 6]));
+	file(root, ".ferry/skills/hw-ppt/references/keep-me/tracked.md", "will be removed");
+	file(root, ".ferry/skills/hw-ppt/references/keep-me/local.md", "private kb path");
+	const before = collectResource(root, ".ferry/skills/hw-ppt").resource;
+
+	const afterRoot = project("prune-empty-after");
+	skill(afterRoot, "v2", "hw-ppt");
+	const after = collectResource(afterRoot, ".ferry/skills/hw-ppt").resource;
+
+	applyPull(root, dir, [before], [after], { bases: { [after.path]: after.hash } });
+	assert.equal(existsSync(join(root, ".ferry/skills/hw-ppt/references/patent-samples")), false);
+	assert.equal(existsSync(join(root, ".ferry/skills/hw-ppt/references/samples")), false);
+	assert.equal(existsSync(join(root, ".ferry/skills/hw-ppt/references/keep-me/tracked.md")), false);
+	assert.equal(readFileSync(join(root, ".ferry/skills/hw-ppt/references/keep-me/local.md"), "utf8"), "private kb path");
+
+	// Even when file hashes already match, applyPull prunes leftover empty subdirectories.
+	mkdirSync(join(root, ".ferry/skills/hw-ppt/references/leftover/nested"), { recursive: true });
+	applyPull(root, dir, [after], [after], { bases: { [after.path]: after.hash } });
+	assert.equal(existsSync(join(root, ".ferry/skills/hw-ppt/references/leftover")), false);
+	assert.equal(readFileSync(join(root, ".ferry/skills/hw-ppt/references/keep-me/local.md"), "utf8"), "private kb path");
+});
+
+test("mergeSkill3 without common base flags one-sided files as no-base conflict instead of keeping server-deleted files", async () => {
+	const localRoot = project("m3-nobase-l"), remoteRoot = project("m3-nobase-r");
+	const md = "---\nname: demo\ndescription: d\n---\nhello\n";
+	file(localRoot, ".ferry/skills/demo/SKILL.md", md);
+	file(localRoot, ".ferry/skills/demo/references/deleted-on-server.md", "stale");
+	file(remoteRoot, ".ferry/skills/demo/SKILL.md", md);
+	const local = collectResource(localRoot, ".ferry/skills/demo").resource;
+	const remote = collectResource(remoteRoot, ".ferry/skills/demo").resource;
+
+	const res = await mergeSkill3(null, local, remote);
+	assert.equal(res.keepLocal.length, 0);
+	assert.equal(res.conflicts.length, 1);
+	assert.equal(res.conflicts[0].kind, "no-base");
+	assert.equal(res.conflicts[0].path, ".ferry/skills/demo/references/deleted-on-server.md");
+});
+
+test("server-deleted skills, ancestor fast-forward without state.json, and leftover empty dirs sync cleanly", async () => {
+	const proj = project("del-sync");
+	rmSync(join(process.env.FERRY_HOME, "skills"), { recursive: true, force: true });
+	rmSync(join(process.env.FERRY_HOME, "resource-sync"), { recursive: true, force: true });
+
+	file(process.env.FERRY_HOME, "skills/hw-ppt/SKILL.md", "---\nname: hw-ppt\ndescription: Slides\n---\nv1\n");
+	file(process.env.FERRY_HOME, "skills/hw-ppt/references/patent-samples/s1.txt", "sample1");
+	file(process.env.FERRY_HOME, "skills/grill-me/SKILL.md", "---\nname: grill-me\ndescription: Grill\n---\nv1\n");
+	file(process.env.FERRY_HOME, "skills/grill-me/references/local.md", "keep my private notes");
+	file(process.env.FERRY_HOME, "skills/old-clean/SKILL.md", "---\nname: old-clean\ndescription: Old\n---\nv1\n");
+	file(process.env.FERRY_HOME, "skills/my-draft/SKILL.md", "---\nname: my-draft\ndescription: Draft\n---\nlocal only\n");
+
+	let head = 0;
+	const history = [];
+	const store = new Map();
+	const blobStore = new Map();
+	const notices = [];
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = async (url, opts = {}) => {
+		const u = new URL(url);
+		if (u.pathname.endsWith("/projects") && (!opts.method || opts.method === "GET")) {
+			return json({ projects: [{ id: "g1", name: GLOBAL_PROJECT_NAME }] });
+		}
+		if (u.pathname.endsWith("/have")) {
+			const { shas } = JSON.parse(opts.body);
+			return json({ have: shas.filter((s) => blobStore.has(s)) });
+		}
+		if (u.pathname.endsWith("/blobs")) {
+			const body = JSON.parse(opts.body);
+			if (body.shas) {
+				const out = {};
+				for (const s of body.shas) out[s] = blobStore.get(s);
+				return json({ blobs: out });
+			}
+			const raw = Buffer.from(blobStore.get(body.sha), "base64");
+			return json({ sha: body.sha, total: raw.length, offset: body.offset, data: raw.subarray(body.offset, body.offset + body.limit).toString("base64") });
+		}
+		if (u.pathname.endsWith("/commit")) {
+			const change = JSON.parse(opts.body);
+			for (const r of change.put ?? []) {
+				const resolvedFiles = r.files.map((f) => {
+					if (typeof f.data === "string") blobStore.set(f.sha256, f.data);
+					return { ...f, data: f.data ?? blobStore.get(f.sha256) };
+				});
+				store.set(r.path, { ...r, files: resolvedFiles });
+			}
+			for (const p of change.delete ?? []) store.delete(p);
+			head++;
+			history.push({ rev: head, snap: new Map([...store.entries()].map(([k, v]) => [k, { ...v }])) });
+			return json({ ok: true, revision: head });
+		}
+		const pathParam = u.searchParams.get("path");
+		const localHash = u.searchParams.get("local_hash");
+		const revParam = u.searchParams.get("revision");
+		const curRev = revParam ? Number(revParam) : head;
+		const curSnap = revParam ? (history.find((h) => h.rev === curRev)?.snap ?? new Map()) : store;
+		const deleted = [];
+		if (!pathParam && !revParam) {
+			const seen = new Set();
+			for (let i = history.length - 1; i >= 0; i--) {
+				for (const [hp, hres] of history[i].snap.entries()) {
+					if (!store.has(hp) && !seen.has(hp) && hres.kind === "skill") {
+						seen.add(hp);
+						deleted.push({ path: hp, last_hash: hres.hash, last_rev: history[i].rev });
+					}
+				}
+			}
+		}
+		let localIsAncestor;
+		if (pathParam && localHash) {
+			localIsAncestor = history.some((h) => h.rev <= curRev && h.snap.get(pathParam)?.hash === localHash);
+		}
+		const list = [...curSnap.values()].map((r) => ({ ...r, files: r.files.map(({ data: _d, ...meta }) => meta) }));
+		return json({
+			id: "g1", name: GLOBAL_PROJECT_NAME, revision: curRev, resources: list, deleted,
+			resource: pathParam ? curSnap.get(pathParam) ?? null : undefined,
+			...(localIsAncestor !== undefined ? { local_is_ancestor: localIsAncestor } : {}),
+		});
+	};
+	try {
+		const commands = {};
+		createResources({ server: "https://ferry.test", token: "tok" })({
+			registerCommand: (n, def) => { commands[n] = def; },
+			registerTool: () => {},
+			sendMessage: () => {},
+		});
+		const makeCtx = () => ({
+			cwd: proj, hasUI: true, reload: async () => {},
+			ui: {
+				select: async (title, options) => {
+					if (title.startsWith("Skill 文件已更新")) return "取消";
+					return options[0];
+				},
+				editor: async () => {},
+				notify: (m) => notices.push(m),
+			},
+		});
+
+		// 1. Upload hw-ppt, grill-me, old-clean to server (my-draft stays local-only).
+		await commands.sync.handler("upload hw-ppt,grill-me,old-clean -g", makeCtx());
+		assert.equal(head, 1);
+
+		// 2. Another computer deletes grill-me & old-clean on server and deletes patent-samples/s1.txt from hw-ppt.
+		const nextProj = project("del-sync-remote");
+		file(nextProj, ".ferry/skills/hw-ppt/SKILL.md", "---\nname: hw-ppt\ndescription: Slides\n---\nv2\n");
+		const hwV2 = collectResource(nextProj, ".ferry/skills/hw-ppt").resource;
+		for (const f of hwV2.files) blobStore.set(f.sha256, f.data);
+		store.set(".ferry/skills/hw-ppt", hwV2);
+		store.delete(".ferry/skills/grill-me");
+		store.delete(".ferry/skills/old-clean");
+		head++;
+		history.push({ rev: head, snap: new Map([...store.entries()].map(([k, v]) => [k, { ...v }])) });
+
+		// Wipe local state.json to simulate a work PC without local baseline (e.g. unpacked from /sync web).
+		rmSync(join(process.env.FERRY_HOME, "resource-sync"), { recursive: true, force: true });
+
+		// 3. /sync status must flag grill-me and old-clean as server-deleted (and my-draft as never uploaded).
+		await commands.sync.handler("status", makeCtx());
+		assert.match(notices.at(-1), /grill-me：服务端已删除/);
+		assert.match(notices.at(-1), /old-clean：服务端已删除/);
+		assert.match(notices.at(-1), /my-draft：未上传到全局库/);
+
+		// 4. /sync upload --all must NOT resurrect server-deleted grill-me / old-clean!
+		// (Temporarily remove my-draft so upload --all has nothing valid to upload.)
+		const draftDir = join(process.env.FERRY_HOME, "skills/my-draft");
+		const draftBak = join(temp, "my-draft-bak");
+		renameSync(draftDir, draftBak);
+		await commands.sync.handler("upload --all -g", makeCtx());
+		assert.equal(head, 2, "upload --all must not resurrect deleted skills");
+		assert.match(notices.at(-1), /本机没有可上传的新改动|服务端已删除/);
+		renameSync(draftBak, draftDir);
+
+		// 5. /sync install --all cleanly fast-forwards hw-ppt (pruning empty patent-samples/), cleans grill-me & old-clean, preserves local.md & my-draft.
+		await commands.sync.handler("install --all -g", makeCtx());
+		assert.match(readFileSync(join(process.env.FERRY_HOME, "skills/hw-ppt/SKILL.md"), "utf8"), /v2/);
+		assert.equal(existsSync(join(process.env.FERRY_HOME, "skills/hw-ppt/references/patent-samples")), false);
+		assert.equal(existsSync(join(process.env.FERRY_HOME, "skills/grill-me/SKILL.md")), false);
+		assert.equal(readFileSync(join(process.env.FERRY_HOME, "skills/grill-me/references/local.md"), "utf8"), "keep my private notes");
+		assert.equal(existsSync(join(process.env.FERRY_HOME, "skills/old-clean")), false);
+		assert.equal(existsSync(join(process.env.FERRY_HOME, "skills/my-draft/SKILL.md")), true);
+
+		// 6. Leftover empty subdir in an already-synced skill is detected by /sync status and cleaned by /sync install --all.
+		mkdirSync(join(process.env.FERRY_HOME, "skills/hw-ppt/references/leftover-empty"), { recursive: true });
+		await commands.sync.handler("status", makeCtx());
+		assert.match(notices.at(-1), /残留空目录/);
+		await commands.sync.handler("install --all -g", makeCtx());
+		assert.equal(existsSync(join(process.env.FERRY_HOME, "skills/hw-ppt/references/leftover-empty")), false);
 	} finally { globalThis.fetch = originalFetch; }
 });

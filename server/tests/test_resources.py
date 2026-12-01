@@ -397,3 +397,65 @@ def test_incremental_have_blob_ref_base_lookup_zip_and_signed_web_page(tmp_path,
             assert (await c.get(f"/m/skills/{expired_tok}/zip")).status_code == 410
 
     asyncio.run(go())
+
+
+def test_read_reports_deleted_skills_and_local_hash_ancestor(tmp_path, monkeypatch):
+    _cfg, app = make(tmp_path, monkeypatch)
+    a = {"Authorization": "Bearer token-a"}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as c:
+            p = (await c.post("/v1/ferry/resources/projects", headers=a, json={"name": "_global"})).json()["id"]
+            keep_v1 = {"path": ".ferry/skills/keep-me", "files": [
+                {"path": ".ferry/skills/keep-me/SKILL.md", "data": base64.b64encode(b"keep v1\n").decode()},
+                {"path": ".ferry/skills/keep-me/references/old.md", "data": base64.b64encode(b"old\n").decode()},
+            ]}
+            drop_v1 = {"path": ".ferry/skills/drop-me", "files": [
+                {"path": ".ferry/skills/drop-me/SKILL.md", "data": base64.b64encode(b"drop v1\n").decode()},
+            ]}
+            assert (await c.post(commit_url(p, 0), headers=a, json={"put": [keep_v1, drop_v1]})).json()["revision"] == 1
+            head1 = (await c.get(f"/v1/ferry/resources/projects/{p}", headers=a)).json()
+            assert head1["deleted"] == []
+            keep_v1_hash = next(r["hash"] for r in head1["resources"] if r["path"] == ".ferry/skills/keep-me")
+            drop_v1_hash = next(r["hash"] for r in head1["resources"] if r["path"] == ".ferry/skills/drop-me")
+
+            # r2: delete drop-me and remove references/old.md from keep-me.
+            keep_v2 = {"path": ".ferry/skills/keep-me", "files": [
+                {"path": ".ferry/skills/keep-me/SKILL.md", "data": base64.b64encode(b"keep v2\n").decode()},
+            ]}
+            assert (await c.post(commit_url(p, 1), headers=a, json={"put": [keep_v2], "delete": [".ferry/skills/drop-me"]})).json()["revision"] == 2
+            head2 = (await c.get(f"/v1/ferry/resources/projects/{p}", headers=a)).json()
+            keep_v2_hash = next(r["hash"] for r in head2["resources"] if r["path"] == ".ferry/skills/keep-me")
+            assert head2["deleted"] == [{"path": ".ferry/skills/drop-me", "last_hash": drop_v1_hash, "last_rev": 1}]
+
+            # local_hash matching an earlier revision reports local_is_ancestor=True; unknown/future hash reports False.
+            anc_ok = (await c.get(
+                f"/v1/ferry/resources/projects/{p}?path=.ferry%2Fskills%2Fkeep-me&meta=1&local_hash={keep_v1_hash}",
+                headers=a,
+            )).json()
+            assert anc_ok["local_is_ancestor"] is True
+            anc_bad = (await c.get(
+                f"/v1/ferry/resources/projects/{p}?path=.ferry%2Fskills%2Fkeep-me&meta=1&local_hash={'f' * 64}",
+                headers=a,
+            )).json()
+            assert anc_bad["local_is_ancestor"] is False
+            anc_future = (await c.get(
+                f"/v1/ferry/resources/projects/{p}?path=.ferry%2Fskills%2Fkeep-me&revision=1&meta=1&local_hash={keep_v2_hash}",
+                headers=a,
+            )).json()
+            assert anc_future["local_is_ancestor"] is False
+
+            # Re-uploading drop-me removes it from deleted; deleting it again reports the newer last_rev/last_hash.
+            drop_v3 = {"path": ".ferry/skills/drop-me", "files": [
+                {"path": ".ferry/skills/drop-me/SKILL.md", "data": base64.b64encode(b"drop v3\n").decode()},
+            ]}
+            assert (await c.post(commit_url(p, 2), headers=a, json={"put": [drop_v3]})).json()["revision"] == 3
+            head3 = (await c.get(f"/v1/ferry/resources/projects/{p}", headers=a)).json()
+            assert head3["deleted"] == []
+            drop_v3_hash = next(r["hash"] for r in head3["resources"] if r["path"] == ".ferry/skills/drop-me")
+
+            assert (await c.post(commit_url(p, 3), headers=a, json={"delete": [".ferry/skills/drop-me"]})).json()["revision"] == 4
+            head4 = (await c.get(f"/v1/ferry/resources/projects/{p}", headers=a)).json()
+            assert head4["deleted"] == [{"path": ".ferry/skills/drop-me", "last_hash": drop_v3_hash, "last_rev": 3}]
+
+    asyncio.run(go())
