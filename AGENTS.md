@@ -1,6 +1,6 @@
-# Ferry: notes for Claude sessions
+# Ferry: notes for agent sessions
 
-This file is the project's memory. Every Claude session (cloud, desktop, local) reads it at start, so
+This file is the project's memory. Every agent session (Ferry, Antigravity, local or remote) reads it at start, so
 anything a later session must know goes here, not only in a chat. Keep it short and current; history
 lives in merged PRs and git log.
 
@@ -22,6 +22,9 @@ code map).
   tracked changes), research, documents, code.
 - Taste: fewer parts. Do it the way Cursor / Claude Code do it before inventing a new tool or setting.
   Features that do not pay for themselves get deleted.
+- Collaboration rule (push back, do not rubber-stamp): when the owner proposes an idea or direction, challenge
+  weak assumptions, point out edge cases or maintenance costs, and debate trade-offs BEFORE editing files.
+  Never flatter ("非常准确" etc.) and never invent tidy-looking checklists/taxonomies without real facts.
 
 ## Removed on purpose (do not bring back without asking)
 
