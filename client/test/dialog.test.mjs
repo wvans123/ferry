@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { FerryMultiSelectDialog, FerryProgressDialog, FerrySelectDialog, multiSelectDialog, patchUISelect, runWithProgress, selectDialog } from "../lib/dialog.mjs";
+import { FerryInputDialog, FerryMultiSelectDialog, FerryProgressDialog, FerrySelectDialog, inputDialog, multiSelectDialog, patchUISelect, runWithProgress, selectDialog } from "../lib/dialog.mjs";
 
 const plain = (lines) => lines.map((l) => stripTerminalSequences(l.replaceAll(CURSOR_MARKER, ""))).join("\n");
 
@@ -168,4 +168,136 @@ test("FerryProgressDialog renders visual progress bar, absorbs mouse events, and
 	assert.equal(val, "done");
 	assert.ok(active instanceof FerryProgressDialog);
 	assert.equal(closed, true);
+});
+
+test("ask_user long Chinese options wrap completely without ellipsis truncation and map mouse clicks across wrapped rows", () => {
+	const options = [
+		"方案A：地面核心网侧集中预建立 (recommended) - 由地面AMF统一订阅离网事件并分两阶段预建上下文与用户面隧道，兼容传统终端且不增加星上信令负担",
+		"方案B：星上自治触发并本地冻结上下文 - 在馈电断连窗口内保持本地服务并在恢复建链后排空最新状态至地面目标节点",
+		"Other (type your own)",
+	];
+	let picked = null;
+	const dlg = new FerrySelectDialog("这篇专利的主实施例优先采用哪条架构路线？", options, {
+		tui: { terminal: { rows: 24, columns: 64 }, requestRender: () => {} },
+		theme: null,
+		keybindings: null,
+		done: (v) => { picked = v; },
+	});
+
+	const lines = dlg.render(64);
+	assert.ok(lines.length <= 19, `expected <= 19 rows in 24-row terminal, got ${lines.length}`);
+	for (const line of lines) {
+		const w = visibleWidth(line.replaceAll(CURSOR_MARKER, ""));
+		assert.ok(w <= 64, `line exceeded width 64: ${w}`);
+	}
+	const out = plain(lines);
+	// Full tails of both long options appear intact — no ellipsis swallowing!
+	assert.ok(out.includes("不增加星上信令负担"), `option 1 tail was truncated:\n${out}`);
+	assert.ok(out.includes("排空最新状态至地面目标节点"), `option 2 tail was truncated:\n${out}`);
+	assert.ok(!out.includes("…"), `unexpected truncation ellipsis:\n${out}`);
+	// Option 1 spans multiple rows, and clicking the last wrapped line of option 2 picks option 2.
+	const opt2Rows = dlg.lastLayout.optRowMap
+		.map((optIdx, offset) => (optIdx === 1 ? dlg.lastLayout.optRowStart + offset : -1))
+		.filter((r) => r >= 0);
+	assert.ok(opt2Rows.length >= 2, `expected option 2 to wrap across >= 2 rows, got ${opt2Rows.length}`);
+	dlg.handleMouse({ type: "click", button: "left", y: opt2Rows.at(-1) });
+	assert.equal(picked, options[1]);
+});
+
+test("many long options in a short 16-row terminal stay within viewport and show full selected option while scrolling", () => {
+	const options = Array.from({ length: 5 }, (_, i) =>
+		`选项${i + 1}：完整保留说明文字第${i + 1}条内容，即使终端窗口很矮也要能完整看清当前高亮项末尾标记END_${i + 1}`
+	);
+	const dlg = new FerrySelectDialog("请选择本轮方案方向：", options, {
+		tui: { terminal: { rows: 16, columns: 56 }, requestRender: () => {} },
+		theme: null,
+		keybindings: null,
+		done: () => {},
+	});
+
+	const frame1 = dlg.render(56);
+	assert.ok(frame1.length <= 11, `expected <= 11 rows in 16-row terminal, got ${frame1.length}`);
+	const text1 = plain(frame1);
+	assert.ok(text1.includes("END_1"), `selected option 1 should be fully visible:\n${text1}`);
+	assert.match(text1, /选项 1\/5/);
+
+	// Move down to option 4: viewport budget still holds and option 4 is shown completely.
+	dlg.handleInput("\x1b[B");
+	dlg.handleInput("\x1b[B");
+	dlg.handleInput("\x1b[B");
+	const frame4 = dlg.render(56);
+	assert.ok(frame4.length <= 11, `expected <= 11 rows after scrolling, got ${frame4.length}`);
+	const text4 = plain(frame4);
+	assert.ok(text4.includes("END_4"), `selected option 4 should be fully visible:\n${text4}`);
+	assert.match(text4, /选项 4\/5/);
+});
+
+test("FerryMultiSelectDialog wraps long labels cleanly and clicking a wrapped continuation line toggles the right item", () => {
+	const labels = [
+		"patent-disclosure (v11) - 交底书 Word 撰写与黑白红时序图自动防吞字工具",
+		"hw-ppt (v25) - 专利胶片与多风格工作汇报胶片生成套件",
+	];
+	let chosen = null;
+	const dlg = new FerryMultiSelectDialog("选择要更新的 Skill", labels, {
+		tui: { terminal: { rows: 24, columns: 52 }, requestRender: () => {} },
+		theme: null,
+		keybindings: null,
+		allIndices: [0, 1],
+		done: (v) => { chosen = v; },
+	});
+	const lines = dlg.render(52);
+	const out = plain(lines);
+	assert.ok(out.includes("自动防吞字工具"), `wrapped multi-select label truncated:\n${out}`);
+	const item0Rows = dlg.lastLayout.optRowMap
+		.map((optIdx, offset) => (optIdx === 0 ? dlg.lastLayout.optRowStart + offset : -1))
+		.filter((r) => r >= 0);
+	assert.ok(item0Rows.length >= 2);
+	// Click the 2nd wrapped row of item 0 to toggle it on, then press Enter to confirm.
+	dlg.handleMouse({ type: "click", button: "left", y: item0Rows[1] });
+	dlg.handleInput("\r");
+	assert.deepEqual(chosen, [0]);
+});
+
+test("FerryInputDialog wraps long multi-line input via pi-tui Editor, propagates focus, and honors AbortSignal", async () => {
+	let submitted = null;
+	const dlg = new FerryInputDialog("请补充你的具体要求：", "输入自定义意见", {
+		tui: { terminal: { rows: 22, columns: 48 }, requestRender: () => {} },
+		theme: null,
+		keybindings: null,
+		done: (v) => { submitted = v; },
+	});
+	dlg.focused = true;
+	assert.equal(dlg.editor.focused, true);
+
+	const longChinese = "希望在实施例一里把地面控制网元预置冻结规则和卫星重连排空状态这两步写得更具体一些";
+	for (const ch of longChinese) dlg.handleInput(ch);
+	const rendered = dlg.render(48);
+	assert.ok(rendered.length <= 17, `expected <= 17 rows in 22-row terminal, got ${rendered.length}`);
+	const out = plain(rendered);
+	// Both start and end of the long input are visible simultaneously across wrapped lines!
+	assert.ok(out.includes("希望在实施例一"), `input start scrolled away:\n${out}`);
+	assert.ok(out.includes("写得更具体一些"), `input end missing:\n${out}`);
+	dlg.handleInput("\r");
+	assert.equal(submitted, longChinese);
+
+	// patchUISelect also patches ui.input through ui.custom and honors AbortSignal.
+	let activeInput = null;
+	const customUI = {
+		select: async () => "A",
+		input: async () => { throw new Error("should use custom input"); },
+		custom: (factory) => new Promise((resolve) => {
+			activeInput = factory({ terminal: { rows: 24, columns: 80 }, requestRender: () => {} }, null, null, (v) => resolve(v));
+			activeInput.render(80);
+		}),
+	};
+	patchUISelect(customUI);
+	const ac = new AbortController();
+	const p = customUI.input("自定义回答", "your answer", { signal: ac.signal });
+	assert.ok(activeInput instanceof FerryInputDialog);
+	ac.abort();
+	assert.equal(await p, undefined);
+
+	// Plain mock without ui.custom falls back to native ui.input cleanly.
+	const mockUI = { input: async () => "mocked" };
+	assert.equal(await inputDialog(mockUI, "q", "p"), "mocked");
 });

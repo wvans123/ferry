@@ -5,11 +5,14 @@
 // clipped off-screen (or overflow terminal scrollback) and ↑/↓ or the mouse wheel cannot reach them.
 //
 // FerrySelectDialog guarantees `render(width).length <= terminal.rows - 5` on every frame:
-//   - Choice buttons stay pinned and visible at the bottom at all times (1 row per visible option).
+//   - Choice buttons stay pinned and visible at the bottom, automatically wrapping long labels onto multiple
+//     lines with hanging indent instead of truncating them to one line.
 //   - Long `title` details sit inside an internal scrollable window above the buttons:
 //     ←/→, PgUp/PgDn, Home/End, `[`/`]` and mouse wheel scroll the details; ↑/↓ and 1-9 move between buttons.
+// FerryInputDialog wraps pi-tui's multi-line Editor for `ui.input` so free-text answers auto-wrap as you type.
 import {
 	CURSOR_MARKER,
+	Editor,
 	matchesKey,
 	replaceControlCharacters,
 	truncateToWidth,
@@ -37,11 +40,57 @@ export function wrapBodyLines(text, width) {
 	return out.length ? out : [""];
 }
 
-/** Compute visible window [start, end) of length <= maxVisible centered around index. */
-function windowRange(index, total, maxVisible) {
-	if (total <= maxVisible) return { start: 0, end: total };
-	const start = Math.max(0, Math.min(index - Math.floor(maxVisible / 2), total - maxVisible));
-	return { start, end: Math.min(total, start + maxVisible) };
+/** Wrap a single choice label into 1+ lines with hanging indent aligned under its number or checkbox prefix. */
+export function wrapOptionText(rawOption, index, safeWidth, numbered) {
+	const singleLine = replaceControlCharacters(String(rawOption ?? "").replace(/\s*\n\s*/g, " ").trim());
+	const hasOwnLead = /^(?:\d+[.)]\s+|\[[ xX✓]\]\s+)/.exec(singleLine);
+	const lead = numbered && !hasOwnLead ? `${index + 1}. ` : (hasOwnLead ? hasOwnLead[0] : "");
+	const body = numbered && !hasOwnLead ? singleLine : (hasOwnLead ? singleLine.slice(lead.length) : singleLine);
+	// Left gutter is 3 cols (" → " or "   ") plus `lead` width.
+	const leadW = visibleWidth(lead);
+	const leftCols = Math.min(3 + leadW, Math.max(3, Math.floor(safeWidth / 2)));
+	const textWidth = Math.max(4, safeWidth - leftCols);
+	const wrapped = body ? wrapTextWithAnsi(body, textWidth) : [""];
+	const lines = wrapped.length ? wrapped : [""];
+	return { lead, contIndent: " ".repeat(leftCols), lines };
+}
+
+/** Pick contiguous [start, end) around selectedIndex whose total wrapped rows fit within `rowBudget`. */
+function windowOptionsByRows(optHeights, selectedIndex, rowBudget) {
+	const n = optHeights.length;
+	if (!n) return { start: 0, end: 0, hasOverflow: false, usableRows: rowBudget };
+	const total = optHeights.reduce((sum, h) => sum + h, 0);
+	if (total <= rowBudget) return { start: 0, end: n, hasOverflow: false, usableRows: rowBudget };
+	// Reserve 1 row for the "(选项 X/Y，↑↓ 继续翻选)" indicator when not all options fit.
+	const usableRows = Math.max(1, rowBudget - 1);
+	const clampedIdx = Math.max(0, Math.min(selectedIndex, n - 1));
+	let start = clampedIdx;
+	let end = clampedIdx + 1;
+	let used = Math.min(optHeights[clampedIdx], usableRows);
+	let expandUp = true;
+	while (start > 0 || end < n) {
+		let grew = false;
+		if (expandUp && start > 0 && used + optHeights[start - 1] <= usableRows) {
+			start -= 1;
+			used += optHeights[start];
+			grew = true;
+		} else if (!expandUp && end < n && used + optHeights[end] <= usableRows) {
+			used += optHeights[end];
+			end += 1;
+			grew = true;
+		} else if (start > 0 && used + optHeights[start - 1] <= usableRows) {
+			start -= 1;
+			used += optHeights[start];
+			grew = true;
+		} else if (end < n && used + optHeights[end] <= usableRows) {
+			used += optHeights[end];
+			end += 1;
+			grew = true;
+		}
+		if (!grew) break;
+		expandUp = !expandUp;
+	}
+	return { start, end, hasOverflow: start > 0 || end < n, usableRows };
 }
 
 export class FerrySelectDialog {
@@ -54,7 +103,7 @@ export class FerrySelectDialog {
 		this.done = done;
 		this.selectedIndex = 0;
 		this.bodyScroll = 0;
-		this.lastLayout = { bodyLines: 1, bodyMaxRows: 1, optStart: 0, optEnd: options.length, optRowStart: 0, optRowEnd: 0 };
+		this.lastLayout = { bodyLines: 1, bodyMaxRows: 1, optStart: 0, optEnd: options.length, optRowStart: 0, optRowEnd: 0, optRowMap: [] };
 		this.remainingSeconds = timeout && timeout > 0 ? Math.ceil(timeout / 1000) : 0;
 		this.timer = null;
 		if (this.remainingSeconds > 0) {
@@ -92,14 +141,35 @@ export class FerrySelectDialog {
 
 		// Reserve 4 chrome rows: top border, separator/scroll bar, key hints, bottom border.
 		const availContentRows = Math.max(5, maxTotalRows - 4);
-		const maxOptVisible = Math.max(2, Math.min(this.options.length, 8, Math.floor(availContentRows * 0.55)));
-		const { start: optStart, end: optEnd } = windowRange(this.selectedIndex, this.options.length, maxOptVisible);
-		const hasOptOverflow = optStart > 0 || optEnd < this.options.length;
-		const optRowsCount = (optEnd - optStart) + (hasOptOverflow ? 1 : 0);
-
-		const bodyMaxRows = Math.max(2, availContentRows - optRowsCount);
 		const titleText = this.remainingSeconds > 0 ? `${this.baseTitle} (${this.remainingSeconds}s)` : this.baseTitle;
 		const bodyAll = wrapBodyLines(titleText, innerWidth);
+
+		const numbered = this.options.length <= 9;
+		const wrappedOpts = this.options.map((opt, idx) => wrapOptionText(opt, idx, safeWidth, numbered));
+		const optHeights = wrappedOpts.map((w) => w.lines.length);
+		const totalOptRows = optHeights.reduce((sum, h) => sum + h, 0);
+
+		// Dynamic budget split: short question + long options gives spare vertical space to wrapped options;
+		// long details (e.g. /sync diff or multi-line bash approval) keep short buttons pinned and scroll details.
+		let bodyMaxRows;
+		let optRowBudget;
+		if (bodyAll.length + totalOptRows <= availContentRows) {
+			bodyMaxRows = bodyAll.length;
+			optRowBudget = totalOptRows;
+		} else if (totalOptRows <= Math.max(2, Math.floor(availContentRows * 0.55))) {
+			optRowBudget = totalOptRows;
+			bodyMaxRows = Math.max(2, availContentRows - optRowBudget);
+		} else if (bodyAll.length <= Math.max(2, availContentRows - 3)) {
+			bodyMaxRows = bodyAll.length;
+			optRowBudget = Math.max(3, availContentRows - bodyMaxRows);
+		} else {
+			bodyMaxRows = Math.max(2, Math.floor(availContentRows * 0.42));
+			optRowBudget = Math.max(3, availContentRows - bodyMaxRows);
+		}
+
+		const { start: optStart, end: optEnd, hasOverflow: hasOptOverflow, usableRows: optUsableRows } =
+			windowOptionsByRows(optHeights, this.selectedIndex, optRowBudget);
+
 		const maxScroll = Math.max(0, bodyAll.length - bodyMaxRows);
 		if (this.bodyScroll > maxScroll) this.bodyScroll = maxScroll;
 		if (this.bodyScroll < 0) this.bodyScroll = 0;
@@ -133,19 +203,35 @@ export class FerrySelectDialog {
 			lines.push("");
 		}
 
-		// 4. Always-visible choice buttons
+		// 4. Always-visible multi-line wrapped choice buttons
 		const optRowStart = lines.length;
-		const numbered = this.options.length <= 9;
-		for (let i = optStart; i < optEnd; i++) {
+		const optRowMap = [];
+		let rowsRemaining = optUsableRows;
+		for (let i = optStart; i < optEnd && rowsRemaining > 0; i++) {
 			const isSelected = i === this.selectedIndex;
-			const singleLine = replaceControlCharacters(String(this.options[i] ?? "").replace(/\s*\n\s*/g, " "));
-			const numPrefix = numbered && !/^\d+[.)]\s|^\[[ xX]\]/.test(singleLine) ? `${i + 1}. ` : "";
-			const rawOption = truncateToWidth(`${numPrefix}${singleLine}`, Math.max(4, safeWidth - 4), "…");
-			if (isSelected) {
-				pushLine(` ${this.fg("accent", "→ ")}${this.fg("accent", this.bold(rawOption))}`, true);
-			} else {
-				pushLine(`   ${this.fg("text", rawOption)}`);
+			const { lead, contIndent, lines: oLines } = wrappedOpts[i];
+			const take = Math.min(oLines.length, rowsRemaining);
+			const clipped = take < oLines.length;
+			for (let j = 0; j < take; j++) {
+				let seg = oLines[j];
+				if (clipped && j === take - 1) {
+					const maxSegW = Math.max(4, safeWidth - visibleWidth(j === 0 ? `   ${lead}` : contIndent));
+					seg = truncateToWidth(`${seg}…`, maxSegW, "…");
+				}
+				if (j === 0) {
+					if (isSelected) {
+						pushLine(` ${this.fg("accent", "→ ")}${this.fg("accent", this.bold(`${lead}${seg}`))}`, true);
+					} else {
+						pushLine(`   ${this.fg("text", `${lead}${seg}`)}`);
+					}
+				} else if (isSelected) {
+					pushLine(`${contIndent}${this.fg("accent", this.bold(seg))}`);
+				} else {
+					pushLine(`${contIndent}${this.fg("text", seg)}`);
+				}
+				optRowMap.push(i);
 			}
+			rowsRemaining -= take;
 		}
 		const optRowEnd = lines.length;
 		if (hasOptOverflow) {
@@ -168,6 +254,7 @@ export class FerrySelectDialog {
 			optEnd,
 			optRowStart,
 			optRowEnd,
+			optRowMap,
 		};
 		return lines;
 	}
@@ -208,7 +295,8 @@ export class FerrySelectDialog {
 		if (event.button === "left" && (event.type === "press" || event.type === "click")) {
 			const row = event.y;
 			if (typeof row === "number" && row >= this.lastLayout.optRowStart && row < this.lastLayout.optRowEnd) {
-				const idx = this.lastLayout.optStart + (row - this.lastLayout.optRowStart);
+				const mapped = this.lastLayout.optRowMap?.[row - this.lastLayout.optRowStart];
+				const idx = typeof mapped === "number" ? mapped : (this.lastLayout.optStart + (row - this.lastLayout.optRowStart));
 				if (idx >= 0 && idx < this.options.length) {
 					this.selectedIndex = idx;
 					if (event.type === "click") {
@@ -436,7 +524,8 @@ export class FerryMultiSelectDialog extends FerrySelectDialog {
 		if (event?.button === "left" && event.type === "click") {
 			const row = event.y;
 			if (typeof row === "number" && row >= this.lastLayout.optRowStart && row < this.lastLayout.optRowEnd) {
-				const optIdx = this.lastLayout.optStart + (row - this.lastLayout.optRowStart);
+				const mapped = this.lastLayout.optRowMap?.[row - this.lastLayout.optRowStart];
+				const optIdx = typeof mapped === "number" ? mapped : (this.lastLayout.optStart + (row - this.lastLayout.optRowStart));
 				if (optIdx >= 0 && optIdx < this.options.length) {
 					this.selectedIndex = optIdx;
 					if (this.itemIndexAtRow(optIdx) >= 0) {
@@ -524,11 +613,223 @@ export async function multiSelectDialog(ui, title, itemLabels, opts = {}) {
 	});
 }
 
-/** Patch ctx.ui.select once per UI context so every Ferry dialog (permissions, /sync, ask_user, /config, etc.) fits on screen. */
+export class FerryInputDialog {
+	constructor(title, placeholder, { tui, theme, keybindings, done, timeout, initialValue } = {}) {
+		this.baseTitle = String(title ?? "");
+		this.placeholder = String(placeholder ?? "").trim();
+		this.tui = tui;
+		this.theme = theme;
+		this.keybindings = keybindings;
+		this.done = done;
+		this.titleScroll = 0;
+		this.lastLayout = { titleLines: 1, titleMaxRows: 1, editorRowStart: 0, editorRowEnd: 0 };
+		this._focused = false;
+		const id = (s) => s;
+		const editorTui = tui?.terminal ? tui : {
+			terminal: { rows: this.termRows(), columns: process.stdout?.columns ?? 80 },
+			requestRender: () => tui?.requestRender?.(),
+		};
+		this.editor = new Editor(editorTui, {
+			borderColor: (s) => this.fg("border", s),
+			selectList: { selectedPrefix: id, selectedText: id, description: id, scrollInfo: id, noMatch: id },
+		}, { paddingX: 1 });
+		if (initialValue !== undefined && initialValue !== null) {
+			this.editor.setText(String(initialValue));
+		}
+		this.editor.onSubmit = (text) => {
+			this.dispose();
+			this.done(text);
+		};
+		this.remainingSeconds = timeout && timeout > 0 ? Math.ceil(timeout / 1000) : 0;
+		this.timer = null;
+		if (this.remainingSeconds > 0) {
+			this.timer = setInterval(() => {
+				this.remainingSeconds -= 1;
+				if (this.remainingSeconds <= 0) {
+					this.dispose();
+					this.done(undefined);
+				} else {
+					this.tui?.requestRender?.();
+				}
+			}, 1000);
+			this.timer.unref?.();
+		}
+	}
+
+	get focused() {
+		return this._focused;
+	}
+
+	set focused(value) {
+		this._focused = Boolean(value);
+		this.editor.focused = this._focused;
+	}
+
+	fg(color, text) {
+		return this.theme?.fg ? this.theme.fg(color, text) : text;
+	}
+
+	bold(text) {
+		return this.theme?.bold ? this.theme.bold(text) : text;
+	}
+
+	termRows() {
+		const r = this.tui?.terminal?.rows ?? process.stdout?.rows ?? 28;
+		return Number.isFinite(r) && r > 0 ? r : 28;
+	}
+
+	render(width) {
+		const safeWidth = Math.max(16, Math.floor(width));
+		const innerWidth = Math.max(8, safeWidth - 2);
+		const maxTotalRows = Math.max(9, this.termRows() - 5);
+
+		const editorLines = this.editor.render(safeWidth);
+		const showPlaceholder = Boolean(this.placeholder);
+		// Reserve: top border (1) + editor lines + optional placeholder hint (1) + key hint (1) + bottom border (1)
+		const fixedRows = 3 + editorLines.length + (showPlaceholder ? 1 : 0);
+		const titleText = this.remainingSeconds > 0 ? `${this.baseTitle} (${this.remainingSeconds}s)` : this.baseTitle;
+		const titleAll = wrapBodyLines(titleText, innerWidth);
+		const titleMaxRows = Math.max(1, maxTotalRows - fixedRows);
+		const hasTitleOverflow = titleAll.length > titleMaxRows;
+		const titleBudget = hasTitleOverflow ? Math.max(1, titleMaxRows - 1) : titleMaxRows;
+		const maxScroll = Math.max(0, titleAll.length - titleBudget);
+		if (this.titleScroll > maxScroll) this.titleScroll = maxScroll;
+		if (this.titleScroll < 0) this.titleScroll = 0;
+		const titleSlice = titleAll.slice(this.titleScroll, this.titleScroll + titleBudget);
+
+		const lines = [];
+		const pushLine = (raw) => {
+			const fitted = visibleWidth(raw) > safeWidth ? truncateToWidth(raw, safeWidth, "…") : raw;
+			lines.push(fitted);
+		};
+
+		pushLine(this.fg("border", "─".repeat(safeWidth)));
+		titleSlice.forEach((tLine, idx) => {
+			const globalIdx = this.titleScroll + idx;
+			const styled = globalIdx === 0 ? this.fg("accent", this.bold(tLine)) : this.fg("text", tLine);
+			pushLine(` ${styled}`);
+		});
+		if (hasTitleOverflow) {
+			const from = this.titleScroll + 1;
+			const to = Math.min(titleAll.length, this.titleScroll + titleSlice.length);
+			pushLine(this.fg("warning", ` ── 问题第 ${from}-${to} / ${titleAll.length} 行（PgUp/PgDn 翻看） ──`));
+		}
+		if (showPlaceholder) {
+			pushLine(this.fg("muted", ` 提示：${replaceControlCharacters(this.placeholder)}`));
+		}
+		const editorRowStart = lines.length;
+		lines.push(...editorLines);
+		const editorRowEnd = lines.length;
+		const hint = hasTitleOverflow
+			? " Enter 确认  •  Shift+Enter 换行  •  PgUp/PgDn 翻看问题  •  Esc 取消"
+			: " Enter 确认  •  Shift+Enter 换行  •  Esc 取消";
+		pushLine(this.fg("muted", hint));
+		pushLine(this.fg("border", "─".repeat(safeWidth)));
+
+		this.lastLayout = { titleLines: titleAll.length, titleMaxRows: titleBudget, editorRowStart, editorRowEnd };
+		return lines;
+	}
+
+	handleMouse(event) {
+		if (!event) return undefined;
+		if (typeof event.y === "number" && event.y >= this.lastLayout.editorRowStart && event.y < this.lastLayout.editorRowEnd) {
+			return this.editor.handleMouse?.({ ...event, y: event.y - this.lastLayout.editorRowStart }) ?? { handled: true, render: false };
+		}
+		if (event.type === "wheel" && event.wheelDelta) {
+			const maxScroll = Math.max(0, this.lastLayout.titleLines - this.lastLayout.titleMaxRows);
+			if (maxScroll > 0) {
+				const step = event.wheelDelta < 0 ? -2 : 2;
+				const next = Math.max(0, Math.min(maxScroll, this.titleScroll + step));
+				if (next !== this.titleScroll) {
+					this.titleScroll = next;
+					return { handled: true, render: true };
+				}
+			}
+		}
+		return { handled: true, render: false };
+	}
+
+	handleInput(data) {
+		const kb = this.keybindings;
+		if (kb?.matches?.(data, "tui.select.cancel") || matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			this.dispose();
+			this.done(undefined);
+			return;
+		}
+		const maxScroll = Math.max(0, this.lastLayout.titleLines - this.lastLayout.titleMaxRows);
+		if (maxScroll > 0 && (matchesKey(data, "pageUp") || kb?.matches?.(data, "tui.select.pageUp"))) {
+			this.titleScroll = Math.max(0, this.titleScroll - Math.max(1, this.lastLayout.titleMaxRows - 1));
+			return;
+		}
+		if (maxScroll > 0 && (matchesKey(data, "pageDown") || kb?.matches?.(data, "tui.select.pageDown"))) {
+			this.titleScroll = Math.min(maxScroll, this.titleScroll + Math.max(1, this.lastLayout.titleMaxRows - 1));
+			return;
+		}
+		this.editor.handleInput(data);
+	}
+
+	invalidate() {
+		this.editor.invalidate?.();
+	}
+
+	dispose() {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = null;
+		}
+	}
+}
+
+/** Run FerryInputDialog (multi-line auto-wrapping input) when ui.custom is available; fall back to native ui.input in mocks. */
+export async function inputDialog(ui, title, placeholder, opts, fallbackInput) {
+	if (opts?.signal?.aborted) return undefined;
+	if (typeof ui?.custom !== "function") {
+		return fallbackInput ? fallbackInput(title, placeholder, opts) : ui?.input?.(title, placeholder, opts);
+	}
+	return new Promise((resolve) => {
+		let closeFn = null;
+		let dialog = null;
+		let settled = false;
+		const finish = (val) => {
+			if (settled) return;
+			settled = true;
+			opts?.signal?.removeEventListener("abort", onAbort);
+			dialog?.dispose();
+			resolve(val);
+		};
+		const onAbort = () => {
+			if (closeFn) closeFn(undefined);
+			else finish(undefined);
+		};
+		opts?.signal?.addEventListener("abort", onAbort, { once: true });
+		ui.custom((tui, theme, keybindings, done) => {
+			closeFn = done;
+			dialog = new FerryInputDialog(title, placeholder, {
+				tui,
+				theme,
+				keybindings,
+				timeout: opts?.timeout,
+				initialValue: opts?.initialValue,
+				done: (val) => {
+					done(val);
+					finish(val);
+				},
+			});
+			if (opts?.signal?.aborted) queueMicrotask(() => done(undefined));
+			return dialog;
+		}, { blocked: { kind: "question", message: String(title ?? "").slice(0, 200) } }).then(finish, () => finish(undefined));
+	});
+}
+
+/** Patch ctx.ui.select and ctx.ui.input once per UI context so every Ferry dialog wraps cleanly and fits on screen. */
 export function patchUISelect(ui) {
 	if (!ui || typeof ui.select !== "function" || typeof ui.custom !== "function" || PATCHED.has(ui)) return ui;
 	const origSelect = ui.select.bind(ui);
 	ui.select = (title, options, opts) => selectDialog(ui, title, options, opts, origSelect);
+	if (typeof ui.input === "function") {
+		const origInput = ui.input.bind(ui);
+		ui.input = (title, placeholder, opts) => inputDialog(ui, title, placeholder, opts, origInput);
+	}
 	PATCHED.add(ui);
 	return ui;
 }
