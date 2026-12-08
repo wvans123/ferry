@@ -3,6 +3,7 @@ import { test, after } from "node:test";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 const temp = mkdtempSync(join(tmpdir(), "ferry-resources-"));
 process.env.FERRY_HOME = join(temp, "home");
 const {
@@ -366,7 +367,7 @@ test("first-install onboarding hint fires only before local.md exists and built-
 	const { validateSkillDir } = await import("../skills/skill-creator/scripts/validate_skill.mjs");
 	const builtinsRoot = new URL("../skills/", import.meta.url);
 	for (const name of builtinSkillNames()) {
-		const issues = validateSkillDir(new URL(name, builtinsRoot).pathname);
+		const issues = validateSkillDir(fileURLToPath(new URL(name, builtinsRoot)));
 		assert.deepEqual(issues.filter((i) => i.level === "FAIL"), [], `built-in skill ${name} failed validation: ${JSON.stringify(issues)}`);
 	}
 });
