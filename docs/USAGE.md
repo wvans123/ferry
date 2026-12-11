@@ -78,7 +78,7 @@
 |---|---|
 | 对话 | `/new` 新对话 · `/resume` 回到以前的对话 · `/name <名字>` 给对话起名 · `/session` 这次对话的信息 · `/compact [保留什么]` 现在就压缩上下文 · `/rewind` 回到之前某条消息 · `/btw <问题>` 旁问一句，不打断、不进对话 |
 | 干活 | `/goal <目标>` 一直做到完成 · `/boost <问题>` 深度对抗证伪闭环 · `/swarm <任务>` 多 agent 留言板并行协作 · `/run-workflow` 运行 Python 编排工作流 · `/teamwork <目标>` 长周期里程碑治理与独立审计 · `/grill [要做的事]` 动工前先提问对齐 · `/tasks` 待办、子 agent 和后台命令 · `/loop [间隔] <提示>` 定时重复 · `/phone [off]` 手机控制台链接 |
-| 知识 | `/memory` 看记住了什么 · `/memory <内容>` 记一条 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
+| 知识 | `/memory` 看记住了什么 · `/memory search <关键词>` 全文检索记忆 · `/memory [user] <内容>` 记一条 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
 | 信息 | `/context [大小]` 上下文用了多少，带大小就改（如 `/context 400k`）· `/cost` 花了多少 token 和钱 · `/status` 连接、模型、用了哪些规则文件，并做一次快速检查 |
 | 设置 | `/config` 常用设置 · `/model` 选模型 · `/mcp` MCP 服务器 · `/quit` 退出 |
 | 问题 | `/report [哪里不对]` 让 agent 写一份问题报告，你看过同意后经服务端发到 GitHub（见[报告问题](#报告问题)） |
@@ -86,7 +86,7 @@
 几个要多说一句的：
 
 - `/rewind` 选你之前发的一条消息，回到它发出之前。可以只退对话、只退文件，或者两样一起退，那条消息会放回输入框，改一改再发。退回去的那段对话仍留在记录里。文件只管 agent 用 edit/write 改过的，命令造成的改动请用 git 恢复。
-- `/memory` 默认存在这个项目；`/memory user 内容` 存到所有项目，`/memory global 内容` 存到服务端（见[记忆](#记忆)）。平时直接说"记住……"也行。
+- `/memory` 默认存在这个项目；`/memory user 内容` 存到这台电脑的所有项目；`/memory search 关键词` 跨项目和个人记忆全文检索（见[记忆](#记忆)）。平时直接说"记住……"也行。
 - 底栏的 `23%/500k (auto)` 意思是上下文用了 23%，上限 500k，到 `compactAt` 或 `compactLimit` 时自动写摘要。右边的 `auto` 是模型名，表示由服务端选模型。
 - `/context 400k` 改当前模型的上下文长度，马上生效并记住；`/context auto` 回到服务端的设置。不能超过模型本身支持的长度。上下文越大，压缩前能留的历史越多，每次请求也越贵。
 
@@ -233,49 +233,18 @@ Shift+Tab 在四种模式之间切换，底栏显示当前模式：
 
 ### 记忆
 
-跨对话记住你的偏好、纠正和项目里的决定。说"记住……"或"忘掉……"就行。
+跨对话记住你的偏好、纠正和项目里的决定，全部保存在工作电脑本地。说"记住……"或"忘掉……"就行。
 
 | 层 | 存在哪 | 放什么 |
 |---|---|---|
-| 项目 | 工作电脑 `%USERPROFILE%\.ferry\memory` | 这个项目的决定和约定 |
-| 个人（user） | 同上 | 这台电脑上所有项目都用得上的偏好 |
-| 全局（global） | 服务端，管理页"设备和记忆"里打开 | 你所有电脑共用的偏好、习惯、术语。工作内容不放这里 |
+| 项目（project） | 工作电脑 `%USERPROFILE%\.ferry\memory\projects\<项目>` | 这个项目的决定、约定和踩坑记录 |
+| 个人（user） | 工作电脑 `%USERPROFILE%\.ferry\memory\user` | 这台电脑上所有项目都用得上的偏好和纠正 |
 
-都是能直接改的 Markdown 文件。系统提示里只放目录，正文按需读。agent 用已有的名字再存一条不同的内容时，旧记忆不会被盖掉：它会先拿到旧内容，合并后再确认覆盖，或者换个名字存。
+每条记忆都是可以直接编辑的 Markdown 文件，开头带元数据（`updated`、可选 `type` 和 `tags`）。`type` 支持四类：`user`（个人画像与偏好）、`feedback`（纠正与确认过的做法）、`project`（项目决定与坑）、`reference`（外部资料或文档指针）。系统提示里只放目录，正文按需读；超过 200 行目录上限的旧记忆也可以通过 `memory` 工具的 `action: "search"` 或命令 `/memory search <关键词>` 按名称、标签和正文全文检索出来。
 
-你纠正 agent 的做法时它会记下来；你认可了一个不太常见的做法（说"对，就这样"，或者没反对），它也会记。这类记忆写明规则、原因（Why）和什么时候用（How to apply），以后遇到规则没写到的情况，它能自己判断。存之前它先看目录，已有说同一件事的就合并进那一条，不另起一条。"下周四"这样的说法会写成具体日期。代码、git 记录和 AGENTS.md 里已经有的不记。记忆是当时写下的：里面提到的文件、函数、设置，agent 用之前会先确认还在。
+agent 用已有的名字再存一条不同的内容时，旧记忆不会被盖掉：它会先拿到旧内容，合并后再确认覆盖，或者换个名字存。你纠正 agent 的做法或认可一个非显而易见的做法时，它会写明规则、原因（Why）和适用条件（How to apply）。代码、git 记录和 `AGENTS.md` 里已经有的不重复记。行为规则建议直接放进 `%USERPROFILE%\.ferry\AGENTS.md`（个人全局）或项目根目录的 `AGENTS.md`。
 
-目录里新的一条放在最前面。目录最多读 200 行或 16 KB，满了以后读不到的是最旧的几条。目录超过八成时，agent 会被提醒合并记忆。每条记忆开头记着最后更新的日期（`updated: 2026-11-06`），agent 读的时候会看到"几天前"。
-
-上次对话里的记忆候选：新开 ferry 或输入 `/new` 时，Ferry 看一眼这个文件夹里的上一段对话。你在里面说过至少三句话、而且还没看过，它就把对话精简成文字稿（你的话和 agent 的回答，工具输出只留一行，最多 6 万字）发给服务端，服务端用"写摘要用"的模型挑出最多三条值得记的。每条会弹出来问你：Save 记下（已有的那条就合并更新），Skip 跳过，Skip the rest 后面的都不看。不选就什么都不记。agent 正在干活或者输入框里有字时先不弹，等它停下、输入框空了再弹。服务端不留这份文字稿。每段对话只看一次，看过的记在 `memory\reviewed.json`；之后在这段对话里又多说了三句以上，会再看一次。`ferry -p` 和团队成员不弹。服务端连不上就算了，下次再试，不影响启动。不想要：`ferry config set memoryReview false`。
-
-`/memory tidy`：把这台电脑上的个人和项目记忆发给服务端，模型提出合并、改写、删除，每一条都问你，选 Apply 才改。想让某条永远不被整理，在它的文件开头加一行 `pinned: true`：
-
-```
----
-updated: 2026-11-06
-pinned: true
----
-报告一律用 Word，开修订。
-```
-
-固定的记忆和超过 4000 字的记忆不发给服务端，也不会被候选或整理改动。全局记忆不参与这两样。
-
-`/memory distill`：从很多段旧对话里找反复出现的事，比如同一句纠正说了好几次、同一类活总是同样的做法、同一个错误和它的解决办法，整理成记忆、AGENTS.md 里的规则或技能。分两步：
-
-1. 最近 90 天里你说过至少两句话的对话（所有项目），每段在工作电脑上精简成文字稿，交给服务端"写摘要用"的模型写成一张小卡片：要做什么、结果、你每次回复是认可还是纠正、你的原话、出过什么错怎么解决的。卡片存在 `memory\digests\`，对话没变就不再写。每次最多写 20 张新的，从最新的开始，剩下的下次再写。状态栏显示进度。
-2. 对话当前用的模型一次读完所有卡片，再加上你的记忆、AGENTS.md 和技能列表，提出要加或要改的条目。每条都要带证据：哪段对话、哪天、原话。
-
-Ferry 自己再查一遍证据：原话必须真的在那张卡片上，并且自己数有几段不同的对话。记忆至少 2 段，规则至少 3 段，技能至少 3 段，项目的记忆和规则只算这个项目里的对话。不够的丢掉，写进报告。每条弹出来问你：Apply 写进去，Skip 跳过，Never suggest this again 以后不再提，Stop 后面的都不看。
-
-- 记忆写进个人或项目记忆，固定的不动。
-- 规则写在 AGENTS.md 末尾一段带标记的地方（`<!-- ferry-distill: start -->` 到 `end`），你自己写的部分不动。个人规则是 `%USERPROFILE%\.ferry\AGENTS.md`，项目规则是项目文件夹里的 AGENTS.md。
-- 技能只写到 `%USERPROFILE%\.ferry\skills\<名字>\SKILL.md`，开头带 `source: ferry-distill`。以后只会改带这个标记的技能，你自己写的技能不动。
-- 关于你自己习惯的建议（比如"一开始就说清目标能少一次纠正"）只写进报告。
-
-每次运行都写一份报告 `memory\distill\<日期>.md`：提了什么、改了什么、每个改动的文件改之前的全文（想撤销就照着改回去），还有以前采纳的条目针对的问题后来有没有再出现。一次运行的调用次数：新卡片几张就调几次摘要模型（最多 20 次），再加一次当前模型。`ferry -p` 里只打印出来，什么都不改。
-
-距上次 distill 过了 7 天、又有了 10 段以上新对话时，打开 ferry 会提示一行，一天最多一次。它不会自己跑。不想要这行提示：`ferry config set memoryReview false`。
+目录里新的一条放在最前面。目录最多加载 200 行或 16 KB，超过八成时会提醒 agent 合并整理。每条记忆读出来时都会标明距今几天，agent 使用前会先核对涉及的文件或设置是否仍在。不需要记忆时可以关闭：`ferry config set memory false`。
 
 ### 联网和下载
 
@@ -362,8 +331,8 @@ web_fetch 只把网页的 HTML 转成文字，读不到靠 JavaScript 生成的�
 
 除了普通的 `task` / `task_batch` 子 agent，Ferry 内置了四套面向不同任务形态的编排能力，全部在客户端运行，未启用时自动隐藏对应工具，不占常规对话的 token：
 
-- `/run-workflow`（脚本化确定性流水线）：用纯标准库 Python 3 脚本（支持顶层 `await`）编写循环、并发（`parallel`）、串行（`pipeline`）和分阶段（`phase`）流程，通过本机 JSON-RPC 桥调度隔离 agent，强制每个 agent 通过 `finish` 工具返回严格符合 JSON Schema 的结果。常用流程可存到 `.ferry/workflows/<名字>.py` 或 `~/.ferry/workflows/`，用 `/run-workflow list` 查看、`/run-workflow <名字> --args '{...}'` 反复执行。
-- `/swarm`（多文件并行协作）：协调者拆出多个命名持久化 worker，共用落盘在 `~/.ferry/swarms/<id>/` 下的 `board.jsonl` 留言板和 `members.json` 花名册。空闲 worker 休眠零开销，只在被 `@name`、`@prefix`、`@all` 或 `@#channel` 提及时唤醒；并行改代码时可开 `workspace: "share"` 分配独立 `git worktree`；所有活 worker 都休眠且未结单时自动触发死锁提醒。可用 `/swarm status`、`/swarm board [N]`、`/swarm stop` 查看和控制。
+- `/run-workflow`（脚本化确定性流水线）：用纯标准库 Python 3 脚本（支持顶层 `await`）编写循环、并发（`parallel`）、串行（`pipeline`）和分阶段（`phase`）流程，通过本机 JSON-RPC 桥调度隔离 agent，强制每个 agent 通过 `finish` 工具返回严格符合 JSON Schema 的结果。脚本还提供 `await trajectory(...)` 读取当前会话前期步骤，以及 `await call_tool(...)` 直接调用受权限策略检查的本地只读工具（`read`、`ls`、`find`、`grep`、`office_read`），省去不必要的模型调用。常用流程可存到 `.ferry/workflows/<名字>.py` 或 `~/.ferry/workflows/`，用 `/run-workflow list` 查看、`/run-workflow <名字> --args '{...}'` 反复执行。
+- `/swarm`（多文件并行协作）：协调者拆出多个命名持久化 worker，支持角色分工（`author`/`worker`、`verifier` 只读+测试且硬拦截写文件工具、`explorer`、`researcher` 以及 `.ferry/agents/*.md` 自定义角色）和 `fork` 热上下文继承，共用落盘在 `~/.ferry/swarms/<id>/` 下的 `board.jsonl` 留言板和 `members.json` 花名册。空闲 worker 休眠零开销，只在被 `@name`、`@prefix`、`@all` 或 `@#channel` 提及时唤醒；并行改代码时可开 `workspace: "share"` 分配独立 `git worktree`；配额限流时自动通知协调者切换模型保留历史；所有活 worker 都休眠且未结单时自动触发死锁提醒。可用 `/swarm status`、`/swarm board [N]`、`/swarm inspect <worker>`、`/swarm stop` 查看和控制。
 - `/boost`（单个硬骨头的深度证伪闭环）：把思考档位拉高到 `high`，先用 `boost_falsify(action="frame")` 锁定假设与基线检查，实现候选方案后交给全新上下文的独立证伪者攻击并重跑全部基线检查。只要任一基线检查失败或存在 critical/high 反例，回归棘轮自动判不通过并打回修复，直到证伪者攻不破或达到 `boostMaxRounds`（默认 4 轮）。
 - `/teamwork`（长周期里程碑治理）：先用 `ask_user` 访谈对齐范围，把总纲和里程碑 DAG 落盘到 `.ferry/teamwork/<slug>/BRIEF.md` 与 `MILESTONES.json`；逐个里程碑推进（每个阶段可自由选用 direct、swarm、workflow 或 boost），每个里程碑完成必须通过全新上下文的独立 Audit Gate 才解锁后续阶段。支持重启后用 `/teamwork resume [slug]` 续跑。
 

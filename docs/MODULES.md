@@ -6,8 +6,8 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 
 | 部分 | 客户端模块 | 服务端模块 |
 |---|---|---|
-| 代码 | `client/lib/<名字>.mjs`，导出 `create<名字>(cfg)`，返回一个 pi 扩展（注册工具、命令、事件） | `server/ferry_server/<名字>.py`，逻辑加一个 `mount(app, cfg, ...)`，自己注册自己的接口 |
-| 接入 | `client/bin/ferry.mjs` 的 `extensionFactories` 里一行 | `app.py` 末尾一行 `<名字>.mount(...)` |
+| 代码 | `client/lib/<名字>.mjs`，导出 `create<名字>(cfg)`，返回一个 pi 扩展（注册工具、命令、事件） | `server/ferry_server/<名字>.py`，逻辑加一个挂载函数（新模块用 `mount(app, cfg, ...)`），自己注册自己的接口 |
+| 接入 | `client/bin/ferry.mjs` 的 `extensionFactories` 里一行 | `app.py` 末尾一行挂载调用（`<名字>.mount(...)`；`admin.py` 为 `mount_admin`，`resources.py` 为 `mount_resources`） |
 | 设置 | 写在 `client/lib/config.mjs` 的 `DEFAULTS` 和 `SETTINGS` 里；能关的给一个开关 | 写在 `config.py` 的 `Config` 里；管理页上要改的，在 `admin.py` / `admin.html` 加一块 |
 | 测试 | `client/test/<名字>.test.mjs` | `server/tests/test_<名字>.py` |
 | 端到端 | 用户能看到的行为，在 `selftest/run.py` 加一项检查（下一个空着的 F 编号），列进 GOAL.md；本地用 `--only F编号` 只跑它 | 同左 |
@@ -27,7 +27,7 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 模块 | 做什么 | 代码 | 自测 |
 |---|---|---|---|
 | 增量同步 | 只传新增的消息，每个请求 ≤ 1 MB，服务端拼回完整对话 | `client/lib/sync.mjs`、`server/ferry_server/store.py`、`app.py` | F1–F5、F14、F17、F26、F47 |
-| 模型接入 | 选模型、几家服务商分配和切换、限流和冷却、Claude 原生接口、Responses 接口、费用 | `server/ferry_server/pool.py`、`presets.py`、`responses.py`、`usage.py`、`config.py` | F12、F25、F40、F60 |
+| 模型接入 | 选模型、几家服务商分配和切换、限流和冷却、Claude 原生接口、Responses 接口、费用；客户端只认服务端模型清单 | `client/lib/server-models.mjs`、`server/ferry_server/pool.py`、`presets.py`、`responses.py`、`usage.py`、`config.py` | F12、F25、F40、F60、`server-models.test.mjs` |
 | 上下文 | 服务端写摘要、请求封顶、按模型上下文长度 | `server/ferry_server/fit.py`、`prompt.py`；`client/lib/commands.mjs`（`/context`）、`compact.mjs`（压缩失败两次就停、压缩后的提示）、`config.mjs`（压缩线） | F5、F21、F43、F48、F81、F82 |
 | 提示词 | Ferry 自己的系统提示（客户端 `AGENTS.md`）；服务端纯中转，不插入规则文本 | `client/lib/prompt.mjs`、`server/ferry_server/prompt.py`（仅参数适配与缓存标记） | F9、F33、F63 |
 | 权限 | 四种模式、agent 提议进出计划模式（`switch_mode`）、规则、危险命令、禁止目录 | `client/lib/permissions.mjs`、`guard.mjs` | F15、F32、F90 |
@@ -36,15 +36,16 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 安装和更新 | 离线安装包、小更新包、`ferry update`（也升级本机服务端）、fd 和 rg | `client/lib/setup.mjs`、`toolbins.mjs` | F22、F24 |
 | 管理页 | 服务端的本机网页 | `server/ferry_server/admin.py`、`admin.html` | 服务端单元测试 |
 | 设备 | 每台电脑一个令牌 | `server/ferry_server/devices.py` | F55 |
+| 公用辅助 | 外部文本 `<external>` 标记（供 `web.mjs`、`office.mjs`）、120 列提示词断行还原（供 `goal.mjs`、`memory.mjs`） | `client/lib/external.mjs`、`text.mjs` | `external.test.mjs` |
 
 功能模块：
 
 | 模块 | 做什么 | 代码 | 开关 | 自测 |
 |---|---|---|---|---|
-| 记忆 | 项目、个人记忆；全局记忆在服务端（`memory` 工具与 `/memory` 手工记录） | `client/lib/memory.mjs`、`server/ferry_server/globalmem.py` | `memory`；全局记忆在管理页 | F28、F56、F78、F88、F105 |
-| 子 agent | `task`、`task_batch`；内置 explore、research（上网调研）、review（对照要求检查交付物）、general；支持服务端 `[routing] subagent` 指定子 agent 模型，explore / research 跑满 24 步自动提醒收敛总结；`task` 的 `resume` 追问做完的子 agent（保留最近 5 个）；导出共享的 `openAgentSession`、`runStructuredAgent`、`validateJsonSchema`、`createGitWorktree` 供工作流与多代理复用 | `client/lib/subagent.mjs` | `subagents`、`maxParallel`；管理页“子 agent 用”或 `agents/<名字>.md` 换模型 | F29、F49、F89、F91、F115 |
-| 工作流 | `/run-workflow` 与 `run_workflow` 工具：纯标准库 Python 3 异步脚本（顶层 `await`）经本机 JSON-RPC 桥调度隔离 agent，提供 `agent`、`parallel`、`pipeline`、`phase`、`log` 与严格 `finish` JSON Schema 校验；支持 `.ferry/workflows/*.py` 沉淀复用 | `client/lib/workflow.mjs`、`workflow_runner.py`、`client/skills/workflow/` | `subagents`、`maxParallel` | F130、`workflow.test.mjs` |
-| Swarm 协作 | `/swarm`：持久化 `board.jsonl` + `members.json` 共享留言板、持久化命名 worker、按 `@name`/`@prefix`/`@all`/`@#channel` 零成本按需唤醒、可选 `git worktree` 隔离、确定性死锁检测；非 `/swarm` 时工具隐藏零开销 | `client/lib/swarm.mjs`、`client/skills/swarm/` | `subagents`、`maxParallel` | F130、`swarm.test.mjs` |
+| 记忆 | 本机项目与个人记忆（`memory` 工具支持 `type` 分类、`tags` 标签与全文 `search`，以及 `/memory` 手工记录与 `/memory search` 检索） | `client/lib/memory.mjs` | `memory` | F28、F78、F88、F105、`memory.test.mjs` |
+| 子 agent | `task`、`task_batch`；内置 explore、research（上网调研）、review（对照要求检查交付物）、general；支持服务端 `[routing] subagent` 指定子 agent 模型，explore / research 跑满 24 步自动提醒收敛总结；`task` 的 `resume` 追问做完的子 agent（保留最近 5 个）；导出 `validateJsonSchema`、`createGitWorktree`，并在 `cfg` 上挂 `openAgentSession`、`runStructuredAgent` 供工作流与多代理复用 | `client/lib/subagent.mjs` | `subagents`、`maxParallel`；管理页“子 agent 用”或 `agents/<名字>.md` 换模型 | F29、F49、F89、F91、F115 |
+| 工作流 | `/run-workflow` 与 `run_workflow` 工具：纯标准库 Python 3 异步脚本（顶层 `await`）经本机 JSON-RPC 桥调度隔离 agent，提供 `agent`、`parallel`、`pipeline`、`trajectory`、`call_tool`（受权限策略检查的只读本地工具）、`phase`、`log` 与严格 `finish` JSON Schema 校验；支持 `.ferry/workflows/*.py` 沉淀复用 | `client/lib/workflow.mjs`、`workflow_runner.py`、`client/skills/workflow/` | `subagents`、`maxParallel` | F130、`workflow.test.mjs` |
+| Swarm 协作 | `/swarm`：持久化 `board.jsonl` + `members.json` 共享留言板、角色化命名 worker（`author`/`verifier`/`explorer`/`researcher` 及自定义 `.ferry/agents/*.md`，`verifier` 硬拦截写工具）、`fork` 热上下文继承、按 `@name`/`@prefix`/`@all`/`@#channel` 零成本按需唤醒、可选 `git worktree` 隔离、配额错误识别与 `/swarm inspect`、确定性死锁检测；非 `/swarm` 时工具隐藏零开销 | `client/lib/swarm.mjs`、`client/skills/swarm/` | `subagents`、`maxParallel` | F130、`swarm.test.mjs` |
 | 深度证伪 | `/boost`：面向单个疑难问题的「假设与基线检查 → 实现 ↔ 全新上下文独立证伪者（`thinking=high`）」对抗闭环 + 确定性回归棘轮；非 `/boost` 时工具隐藏零开销 | `client/lib/boost.mjs`、`client/skills/boost/` | `boostMaxRounds`、`subagents` | F130、`boost.test.mjs` |
 | 长周期里程碑 | `/teamwork`：前置访谈落盘 `.ferry/teamwork/<slug>/BRIEF.md` 与 `MILESTONES.json`、按依赖 DAG 分里程碑推进（可组合 direct/swarm/workflow/boost）、每阶段独立 Audit Gate 验收，支持重启后 `/teamwork resume` | `client/lib/teamwork.mjs`、`client/skills/teamwork/` | `subagents` | F130、`teamwork.test.mjs` |
 | 工具输出 | 待办（12 次工具调用没更新就提醒）、命令输出去噪、长输出存文件、旧输出和旧的长写入成批省略、连续单个小查看的提醒、`history_search`、`past_conversations` | `client/lib/tools.mjs` | `bigOutputBytes`、`trimOldOutputs`、`batchNudge` | F30、F31、F46、F48、F92、F96 |
@@ -67,8 +68,8 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 手机控制台 | 开着终端的 ferry 在同一个收件箱里是一个会话：传小份状态（目标、待办、最近几步），长连接取手机的命令（插话、暂停或继续目标、空闲时派新活）；`/phone` 推链接，`/phone off` 作废；这个会话的通知都带控制台链接 | `client/lib/console.mjs`、`server/ferry_server/remote.py`；`goal.mjs` 的 `cfg.goalNow`，`phone.mjs`、`heartbeat.mjs`、`watchdog.py` 带会话编号 | `phoneRemote`、`remoteTasks` | F116–F119 |
 | 看门狗 | 干活时每 5 分钟告诉服务端还在跑；跑到一半 15 分钟没消息（网关要确认、睡眠、断网、ferry 退出），服务端自己推手机，又连上时再推一条 | `client/lib/heartbeat.mjs`、`server/ferry_server/watchdog.py` | 客户端 `phoneNotify`；服务端 `stall_minutes`（0 关），要设了 Bark | F112 |
 | 旁问、顾问、回顾 | `advisor` 工具、`/btw`、长请求做完的一句话回顾，共用服务端一个接口；`review` 子 agent 和交付质量提示在 `subagent.mjs`、`prompt.mjs` | `client/lib/side.mjs`、`server/ferry_server/side.py`；`sync.mjs` 里 `cfg.side` 记着对话的服务端副本 | `advisor`、`recap`；服务端管理页的顾问模型 | F83–F85 |
-| Skill 同步 | `/sync`（及 `/skills install` / `upload`、`project_resources`）按账户整包同步带 `SKILL.md` 的 skill 目录（含 `scripts/`、参考文件和模板），默认同步到全局 `~/.ferry/skills`、也可选择当前项目 `.ferry/skills`，分包上传、冲突保护、历史版本恢复；服务端管理页可直接编辑 | `client/lib/resources.mjs`、`server/ferry_server/resources.py`、`admin.py`、`admin.html` | — | 单元测试 |
-| 交互弹窗 | 所有确认框与选择框严格贴合终端高度（按钮底部常驻，长命令或文件清单在框内用 `←`/`→`、`PgUp`/`PgDn` 或滚轮翻页，支持 `1-9` 快选与鼠标点击） | `client/lib/dialog.mjs`；全局接管 `ctx.ui.select` | — | `dialog.test.mjs`、F38 |
+| Skill 同步 | `/sync`（及 `/skills install` / `upload`、`project_resources`）按账户整包同步带 `SKILL.md` 的 skill 目录（含 `scripts/`、参考文件和模板），默认同步到全局 `~/.ferry/skills`、也可选择当前项目 `.ferry/skills`，分包上传、冲突保护、历史版本恢复；内置 `skill-creator` 技能辅助编写与校验 Skill；服务端管理页可直接编辑 | `client/lib/resources.mjs`、`client/skills/skill-creator/`、`server/ferry_server/resources.py`、`admin.py`、`admin.html` | — | 单元测试 |
+| 交互弹窗 | 所有确认框、选择框与多行输入框贴合终端高度（按钮底部常驻，长命令或文件清单在框内用 `←`/`→`、`PgUp`/`PgDn` 或滚轮翻页，支持 `1-9` 快选、多选与鼠标点击） | `client/lib/dialog.mjs`；全局接管 `ctx.ui.select` 与 `ctx.ui.input`（`FerryInputDialog`） | — | `dialog.test.mjs`、F38 |
 | 问题报告 | `/report` 经服务端发 GitHub issue | `client/lib/report.mjs`、`server/ferry_server/report.py` | 服务端设了令牌才发到 GitHub | 单元测试 |
 
-`report.py`、`search.py`、`side.py`、`remote.py`、`watchdog.py`、`resources.py`、`admin.py` 都已按 `mount()` 方式在 `app.py` 末尾接入；对话同步、模型转发和全局记忆的核心接口仍留在 `app.py` 里。
+`report.py`、`search.py`、`side.py`、`remote.py`、`watchdog.py` 在 `app.py` 末尾按 `mount()` 接入，`resources.py` 用 `mount_resources()`、`admin.py` 用 `mount_admin()`；对话同步与纯上下文中转转发接口留在 `app.py` 里。

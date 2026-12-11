@@ -97,7 +97,8 @@ class Stack:
                  start_server: bool = True, extra_toml: str = "", session_store: str = "",
                  server_env: dict | None = None):
         self.root, self.work, self.procs = root, work, []
-        self.base = f"http://{server_host}:8787"
+        self.port = int(os.environ.get("FERRY_SELFTEST_PORT", "8787"))
+        self.base = f"http://{server_host}:{self.port}"
         self.upstream = root / "upstream.jsonl"
         self.data = root / "server-data"
         srv = root / "server"
@@ -106,7 +107,9 @@ class Stack:
         (srv / "rules" / "work.md").write_text("- Project rule v1: answer briefly.\n", encoding="utf-8")
         self.rules = srv / "rules"
         cfg = (ROOT / "server" / "ferry-server.example.toml").read_text(encoding="utf-8")
-        cfg = cfg.replace('host = "127.0.0.1"', f'host = "{server_host}"').replace('data_dir = "data"', f'data_dir = "{self.data.as_posix()}"')
+        cfg = (cfg.replace('host = "127.0.0.1"', f'host = "{server_host}"')
+               .replace("port = 8787", f"port = {self.port}")
+               .replace('data_dir = "data"', f'data_dir = "{self.data.as_posix()}"'))
         cfg = cfg.replace("max_body_bytes = 1000000", f"max_body_bytes = 1000000\nmax_upstream_bytes = {max_upstream}"
                           + (f'\nsession_store = "{session_store}"' if session_store else ""))
         cfg = cfg.replace("https://api.deepseek.com/v1", "http://127.0.0.1:9100/v1")
