@@ -66,3 +66,43 @@ test("a full index: new lines go first so they are loaded, and the model is told
 	_runMemory({ action: "save", scope: "project", name: "old-5", description: "changed", content: "Old five, updated." }, c2);
 	assert.match(loadIndex(dir).split("\n")[0], /\[old-5\]\(old-5\.md\): changed/, "an updated memory moves to the top");
 });
+
+test("memory supports type, tags, and full-body search across scopes even beyond 200-line index limit", () => {
+	const c3 = mkdtempSync(join(tmpdir(), "ferry-memsearch-"));
+	_runMemory({
+		action: "save",
+		scope: "user",
+		name: "sa2-conventions",
+		type: "feedback",
+		tags: ["3gpp", "sa2", "tokens"],
+		description: "Keep SA2 research token-efficient",
+		content: "Use pick.py --exact to verify clause 5.2.3 numbers locally before web_fetch.\nWhy: saves tokens.",
+	}, c3);
+	_runMemory({
+		action: "save",
+		scope: "project",
+		name: "ci-quirk",
+		type: "project",
+		tags: "windows, pytest",
+		description: "Pass --basetemp on Windows",
+		content: "Always pass --basetemp to pytest on Windows to avoid WinError 5.",
+	}, c3);
+
+	assert.match(loadIndex(scopeDir("user", c3)), /\[sa2-conventions\]\(sa2-conventions\.md\) \[feedback\]: Keep SA2 research token-efficient/);
+	const readOut = _runMemory({ action: "read", scope: "user", name: "sa2-conventions" }, c3).content[0].text;
+	assert.match(readOut, /type: feedback; tags: 3gpp, sa2, tokens/);
+
+	// Search by body text + tag across both scopes
+	const r1 = _runMemory({ action: "search", query: "5.2.3 sa2" }, c3).content[0].text;
+	assert.match(r1, /\[sa2-conventions\]/);
+	assert.match(r1, /clause 5\.2\.3/);
+	assert.doesNotMatch(r1, /\[ci-quirk\]/);
+
+	// Search filtered by scope & type
+	const r2 = _runMemory({ action: "search", scope: "project", type: "project", query: "basetemp" }, c3).content[0].text;
+	assert.match(r2, /\[ci-quirk\]/);
+	assert.match(r2, /WinError 5/);
+
+	const r3 = _runMemory({ action: "search", query: "nonexistent-needle-xyz" }, c3).content[0].text;
+	assert.match(r3, /No memories matched/);
+});

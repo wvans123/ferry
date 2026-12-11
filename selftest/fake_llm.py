@@ -322,13 +322,6 @@ def decide_agent(msgs):
             return ("tool", "ask_user", {"questions": [{"question": "Which format for the phone?", "options": [
                 {"label": "Word"}, {"label": "PPT"}], "recommended": ["PPT"]}]})
         return ("text", "PHONEANSWER: " + text_of(tools[-1])[:160].replace("\n", " | "))
-    if "GMEMTEST-SAVE" in first:  # global memory: kept on the Ferry server, for all of the user's computers
-        if not tools:
-            return ("tool", "memory", {"action": "save", "scope": "global", "name": "prefers-tea",
-                                       "description": "drinks tea, not coffee", "content": "The user prefers tea."})
-        return ("text", "GSAVED: " + text_of(tools[-1]))
-    if "GMEMTEST-RECALL" in first:
-        return ("text", "GINDEX HAS prefers-tea" if "[prefers-tea](prefers-tea.md)" in system else "NO GLOBAL MEMORY")
     if "MEMTEST-OVERWRITE" in first:  # save under a name that exists: first without, then with replace
         if len(tools) == 0:
             return ("tool", "memory", {"action": "save", "scope": "project", "name": "test-db", "content": "Use the real database. Port 5433."})

@@ -27,7 +27,6 @@ import httpx
 from . import PROTOCOL, __version__
 from . import presets as presets_mod
 from .config import (STALL_DEFAULT, Config, apply_models_file, load_secrets, render_models_toml, save_secrets, save_settings)
-from . import globalmem
 from . import report as reports
 from . import resources as res_mod
 from . import search as web_search
@@ -143,7 +142,6 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
             "token": next(iter(cfg.users)) if cfg.home else "", "zero_config": bool(cfg.home),
             "session_store": cfg.session_store, "max_upstream_bytes": cfg.max_upstream_bytes,
             "record_details": cfg.record_details, "max_concurrent": cfg.max_concurrent,
-            "shared_memory": cfg.shared_memory,
             "bark": bool(cfg.bark_url), "bark_hint": (cfg.bark_url[:22] + "…") if cfg.bark_url else "", "github_repo": cfg.github_repo, "github_token": bool(reports.github_token(cfg)),
             "search_engine": cfg.search_engine, "search_sources": [web_search.label(s) for s in web_search.sources(cfg)],
             "search_keys": {n: bool(web_search.engine_key(cfg, n)) for n in web_search.ENGINES},
@@ -371,30 +369,6 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
         with open(audit_log, "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "event": "device_remove", "id": dev_id}) + "\n")
         return {"ok": True}
-
-    # ---------- global memory ----------
-
-    @app.put("/admin/api/remote")
-    async def put_remote(request: Request):
-        if not allowed(request, True):
-            return denied()
-        b = json.loads(await request.body() or b"{}")
-        if "shared_memory" in b:
-            cfg.shared_memory = bool(b["shared_memory"])
-        save_settings(cfg)
-        return status()
-
-    @app.get("/admin/api/memory")
-    async def get_memory(request: Request):
-        if not allowed(request):
-            return denied()
-        return {"enabled": cfg.shared_memory, "items": globalmem.listing(cfg.data_dir)}
-
-    @app.delete("/admin/api/memory/{user}/{name}")
-    async def del_memory(user: str, name: str, request: Request):
-        if not allowed(request, True):
-            return denied()
-        return {"ok": globalmem.delete(cfg.data_dir, user, name)}
 
     @app.put("/admin/api/autostart")
     async def autostart(request: Request):

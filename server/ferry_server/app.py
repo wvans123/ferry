@@ -33,7 +33,6 @@ from starlette.background import BackgroundTask
 from . import PROTOCOL, __version__
 from .config import STALL_DEFAULT, Config, provider_labels, refresh_models
 from .devices import Devices
-from . import globalmem
 from . import remote
 from . import report as reports
 from . import search as web_search
@@ -806,49 +805,6 @@ def create_app(cfg: Config) -> FastAPI:
         write(audit_log, event="notify", user=request.state.user, kind=str(b.get("kind") or ""), ok=ok, link=bool(link))
         return {"ok": ok, **({"error": err} if err else {})}
 
-    # ---------- global memory, shared by all of a user's computers (off unless switched on) ----------
-
-    def memory_off():
-        return JSONResponse({"error": {"message": "global memory is off on this Ferry server (admin page: 设备和记忆)"}},
-                            status_code=403)
-
-    @app.get("/v1/ferry/memory")
-    async def memory_index(request: Request):
-        if not cfg.shared_memory:
-            return {"enabled": False, "index": ""}
-        return {"enabled": True, "index": globalmem.index(cfg.data_dir, request.state.user or "")}
-
-    @app.get("/v1/ferry/memory/{name}")
-    async def memory_read(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        text = globalmem.read(cfg.data_dir, request.state.user or "", name)
-        if text is None:
-            return JSONResponse({"error": {"message": f'no global memory named "{name}"'}}, status_code=404)
-        return {"name": globalmem.slug(name), "content": text}
-
-    @app.put("/v1/ferry/memory/{name}")
-    async def memory_save(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        b = json.loads(await request.body() or b"{}")
-        try:
-            n = globalmem.save(cfg.data_dir, request.state.user or "", name, str(b.get("description") or ""),
-                               str(b.get("content") or ""))
-        except ValueError as e:
-            return JSONResponse({"error": {"message": str(e)}}, status_code=400)
-        write(audit_log, event="memory_save", user=request.state.user, device=request.state.device_name, name=n)
-        return {"ok": True, "name": n}
-
-    @app.delete("/v1/ferry/memory/{name}")
-    async def memory_delete(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        had = globalmem.delete(cfg.data_dir, request.state.user or "", name)
-        write(audit_log, event="memory_delete", user=request.state.user, device=request.state.device_name,
-              name=globalmem.slug(name))
-        return {"ok": True, "existed": had}
-
     @app.post("/v1/ferry/have")
     async def have(request: Request):
         """After a restart or /resume the client asks whether the server still has the conversation, tools or blobs."""
@@ -1143,7 +1099,7 @@ def create_app(cfg: Config) -> FastAPI:
     async def anthropic_messages(request: Request):
         """Claude through its own Messages API (prompt caching, thinking, images). The client's pi sends a normal
         Anthropic request in which the conversation is replaced by a reference to the server's copy (synced like
-        the OpenAI-style requests); the system prompt travels as the first synced item. Redaction does not apply."""
+        the OpenAI-style requests); the system prompt travels as the first synced item."""
         started = time.time()
         reload()
         payload = json.loads(await request.body())

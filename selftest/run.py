@@ -1632,16 +1632,6 @@ def check_v018(root: Path, work: Path) -> None:
         check("F55 每台电脑一个令牌", ok, "管理页给每台电脑加一个设备、各用各的令牌；作废一台，只有它连不上，别的照常"
               if ok else f"c1={c1} seen={len(seen)} c2={c2} c3={c3} {o1[-200:]} | {o2[-200:]}")
 
-        s.http("PUT", "/admin/api/remote", {"shared_memory": True}, headers=admin)
-        c4, o4 = s.ferry("-p", "GMEMTEST-SAVE remember that I drink tea")
-        c5, o5 = s.ferry("-p", "GMEMTEST-RECALL what do I drink", token=d2["token"])
-        c6, o6 = s.ferry("-p", "GMEMTEST-RECALL what do I drink", token=TOKEN_BOB)
-        stored = list((s.data / "memory").glob("*/prefers-tea.md"))
-        ok = (c4 == 0 and "GSAVED: Saved global memory" in o4 and c5 == 0 and "GINDEX HAS prefers-tea" in o5
-              and "NO GLOBAL MEMORY" in o6 and len(stored) == 1 and not list((s.home / "memory").rglob("prefers-tea.md")))
-        check("F56 全局记忆", ok, "一台电脑存进全局记忆（放在服务端），同一用户的另一台电脑下次对话就看得到；别的用户看不到"
-              if ok else f"{o4[-200:]} | {o5[-200:]} | {o6[-120:]} | {stored}")
-
         s.home.mkdir(parents=True, exist_ok=True)
         (s.home / "config.json").write_text(json.dumps({"blockedSites": ["blocked.test"]}), encoding="utf-8")
         c8, o8 = s.ferry("-p", "BLOCKTEST: read my mail")
