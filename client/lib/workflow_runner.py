@@ -36,6 +36,26 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _POOL = ThreadPoolExecutor(max_workers=16)
 
 
+class ToolError(RuntimeError):
+    """Raised when `call_tool(...)` fails or is denied by Ferry's permission policy."""
+
+    def __init__(self, tool: str, message: str, denied: bool = False):
+        super().__init__(f"{tool}: {message}")
+        self.tool = tool
+        self.message = message
+        self.denied = denied
+
+
+class Step(dict):
+    """Trajectory step dict with attribute access (step.type, step.text, step.tool, step.args, step.output)."""
+
+    def __getattr__(self, key: str):
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(key) from None
+
+
 def _rpc_sync(path: str, payload: dict) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -54,10 +74,16 @@ def _rpc_sync(path: str, payload: dict) -> dict:
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
-            err = json.loads(raw).get("error") or raw
+            parsed = json.loads(raw)
         except Exception:
-            err = raw or str(e)
-        raise RuntimeError(err) from None
+            parsed = {"error": raw or str(e)}
+        if path == "/rpc/call_tool":
+            raise ToolError(
+                str(payload.get("name") or "tool"),
+                str(parsed.get("error") or raw or str(e)),
+                denied=bool(parsed.get("denied") or e.code == 403),
+            ) from None
+        raise RuntimeError(parsed.get("error") or raw or str(e)) from None
     except urllib.error.URLError as e:
         raise RuntimeError(f"workflow bridge error: {e.reason}") from None
 
@@ -77,6 +103,35 @@ def log(*values) -> None:
 
 def phase(name: str) -> None:
     _rpc_sync("/rpc/phase", {"name": str(name)})
+
+
+async def trajectory(
+    last: int | None = None,
+    types: list[str] | None = None,
+    tools: list[str] | None = None,
+    min_index: int | None = None,
+    max_index: int | None = None,
+) -> list[Step]:
+    """Read steps from the parent conversation before this workflow started."""
+    payload: dict = {}
+    if last is not None:
+        payload["last"] = int(last)
+    if types is not None:
+        payload["types"] = list(types)
+    if tools is not None:
+        payload["tools"] = list(tools)
+    if min_index is not None:
+        payload["min_index"] = int(min_index)
+    if max_index is not None:
+        payload["max_index"] = int(max_index)
+    res = await _rpc("/rpc/trajectory", payload)
+    return [Step(s) for s in res.get("steps") or []]
+
+
+async def call_tool(name: str, **kwargs):
+    """Run a permission-checked local read-only tool (`read`, `ls`, `find`, `grep`, `office_read`) without an LLM call."""
+    res = await _rpc("/rpc/call_tool", {"name": str(name), "args": kwargs})
+    return res.get("result")
 
 
 class AgentHandle:
@@ -283,6 +338,10 @@ async def _main() -> int:
         "agent": agent,
         "parallel": parallel,
         "pipeline": pipeline,
+        "trajectory": trajectory,
+        "call_tool": call_tool,
+        "ToolError": ToolError,
+        "Step": Step,
     }
     try:
         code = _compile_top_level_async(source, filename)

@@ -178,3 +178,106 @@ test("createGitWorktree creates isolated detached worktree and removeGitWorktree
 	removeGitWorktree(wt.repoRoot, wt.dir);
 	assert.equal(existsSync(wt.dir), false);
 });
+
+test("runWorkflow exposes trajectory() with filters and attribute access", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "ferry-wf-traj-"));
+	const trajectoryBranch = [
+		{ type: "message", message: { role: "user", content: "Investigate timeout in auth.mjs" } },
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: "Let me inspect auth.mjs" },
+					{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "auth.mjs" } },
+				],
+			},
+		},
+		{ type: "message", message: { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: "const TIMEOUT = 5000;", isError: false } },
+		{ type: "message", message: { role: "user", content: "Now write a workflow" } },
+	];
+	const handlers = { async runOnce() {}, async runTurn() {}, closeHandle() {}, disposeAll() {} };
+	const script = `
+all_steps = await trajectory()
+users = await trajectory(types=["USER_INPUT"])
+reads = await trajectory(tools=["read"])
+tail2 = await trajectory(last=2)
+{
+    "total": len(all_steps),
+    "user_texts": [s.text for s in users],
+    "read_tool": reads[0].tool,
+    "read_out": reads[0].output,
+    "tail_types": [s.type for s in tail2],
+}
+`;
+	const out = await runWorkflow({
+		script,
+		description: "trajectory test",
+		cwd,
+		deps: { handlers, trajectoryBranch },
+	});
+	assert.match(out.output, /'total': 4/);
+	assert.match(out.output, /'read_tool': 'read'/);
+	assert.match(out.output, /const TIMEOUT = 5000;/);
+	assert.match(out.output, /'tail_types': \['GENERIC', 'USER_INPUT'\]/);
+});
+
+test("runWorkflow call_tool() runs read-only local tools and enforces permissions via ToolError(denied=True)", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "ferry-wf-tools-"));
+	mkdirSync(join(cwd, "src"), { recursive: true });
+	writeFileSync(join(cwd, "src", "app.js"), "line1\nconst SECRET_TOKEN = 1;\nline3\n", "utf8");
+	writeFileSync(join(cwd, "secret.env"), "API_KEY=do-not-read\n", "utf8");
+	const handlers = { async runOnce() {}, async runTurn() {}, closeHandle() {}, disposeAll() {} };
+
+	const script = `
+listing = await call_tool("ls", path="src")
+found = await call_tool("find", pattern="*.js")
+text = await call_tool("read", path="src/app.js", offset=2, limit=1)
+hits = await call_tool("grep", pattern="SECRET_TOKEN", path="src")
+env_hits = await call_tool("grep", pattern="API_KEY")
+
+denied_write = None
+try:
+    await call_tool("write", path="src/app.js", content="bad")
+except ToolError as e:
+    denied_write = (e.tool, e.denied)
+
+denied_blocked = None
+try:
+    await call_tool("read", path="secret.env")
+except ToolError as e:
+    denied_blocked = (e.tool, e.denied)
+
+missing_err = None
+try:
+    await call_tool("read", path="no-such-file.txt")
+except ToolError as e:
+    missing_err = (e.tool, e.denied)
+
+{
+    "listing": listing,
+    "found": found,
+    "text": text,
+    "hits": hits,
+    "env_hits": env_hits,
+    "denied_write": denied_write,
+    "denied_blocked": denied_blocked,
+    "missing_err": missing_err,
+}
+`;
+	const out = await runWorkflow({
+		cfg: { mode: "default", blockedPaths: [".env"] },
+		script,
+		description: "call_tool test",
+		cwd,
+		deps: { handlers },
+	});
+	assert.match(out.output, /'listing': \['app\.js'\]/);
+	assert.match(out.output, /'found': \['src\/app\.js'\]/);
+	assert.match(out.output, /'text': 'const SECRET_TOKEN = 1;'/);
+	assert.match(out.output, /'line': 2/);
+	assert.match(out.output, /'env_hits': \[\]/);
+	assert.match(out.output, /'denied_write': \('write', True\)/);
+	assert.match(out.output, /'denied_blocked': \('read', True\)/);
+	assert.match(out.output, /'missing_err': \('read', False\)/);
+});

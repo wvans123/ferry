@@ -2,8 +2,8 @@
 name: workflow
 description: >-
   Write and run deterministic Python workflow scripts with `run_workflow` using
-  `agent`, `parallel`, `pipeline`, `phase`, `log`, and strict JSON Schema outputs.
-  Use for repetitive, staged, or high-fan-out multi-agent pipelines.
+  `agent`, `parallel`, `pipeline`, `trajectory`, `call_tool`, `phase`, `log`, and
+  strict JSON Schema outputs. Use for repetitive, staged, or high-fan-out pipelines.
 ---
 
 # Dynamic Workflows (`run_workflow`)
@@ -29,6 +29,8 @@ Ferry agents execute each step and return strict JSON matching `schema`.
   - `workspace`: `"inherit"` (default) or `"share"` (isolated `git worktree` for parallel code edits).
 - `parallel(items, fn, concurrency=None)` — run concurrently, returning results in input order; cancels siblings if one fails.
 - `pipeline(items, fn)` — run sequentially in order.
+- `await trajectory(last=None, types=None, tools=None, min_index=None, max_index=None)` — inspect steps from the parent conversation before the workflow started (`step.index`, `step.type` in `USER_INPUT|PLANNER_RESPONSE|GENERIC`, `step.status`, `step.text`, `step.tool`, `step.args`, `step.output`).
+- `await call_tool(name, **kwargs)` — run a permission-checked local read-only tool (`read`, `ls`, `find`, `grep`, `office_read`) directly without burning LLM tokens; raises `ToolError(tool, message, denied)` if blocked by policy or if execution fails.
 - `args` — dict passed via `run_workflow(args={...})`.
 - `CWD`, `WORKSPACES` — current working directory.
 

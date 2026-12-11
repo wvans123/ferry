@@ -6,12 +6,14 @@
 // Reusable scripts can be saved in `<project>/.ferry/workflows/*.py` or `<FERRY_HOME>/workflows/*.py`.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { cleanOldFiles, FERRY_HOME } from "./config.mjs";
+import { readOffice } from "./office.mjs";
+import { blockedHit, decide, loadRules } from "./permissions.mjs";
 import { projectRoot } from "./resources.mjs";
 import { findPython } from "./setup.mjs";
 import { createFinishExtension, createGitWorktree, createTranscript, discoverAgents, removeGitWorktree, transcriptPath, withSlot } from "./subagent.mjs";
@@ -22,6 +24,249 @@ const RUNNER_PY = fileURLToPath(new URL("./workflow_runner.py", import.meta.url)
 const WORKFLOW_SKILL = fileURLToPath(new URL("../skills/workflow/SKILL.md", import.meta.url));
 export const WORKFLOWS_DIR = join(FERRY_HOME, "workflows");
 const MAX_OUTPUT_CHARS = 30_000;
+const SAFE_CALL_TOOLS = new Set(["read", "ls", "find", "grep", "office_read"]);
+const STEP_TEXT_CAP = 8_000;
+const READ_BYTES_CAP = 64 * 1024;
+
+function contentText(content) {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((c) => (c?.type === "text" ? c.text : c?.type === "image" ? "[image]" : ""))
+		.filter(Boolean)
+		.join("\n");
+}
+
+/** Snapshot current conversation branch into structured Step dicts (Antigravity trajectory() shape). */
+export function snapshotTrajectory(entries = []) {
+	if (!Array.isArray(entries) || !entries.length) return [];
+	const steps = [];
+	const pendingCalls = new Map(); // toolCallId -> step index in `steps`
+	for (const e of entries) {
+		if (e?.type !== "message" || !e.message) continue;
+		const msg = e.message;
+		if (msg.role === "user") {
+			const text = contentText(msg.content).trim();
+			steps.push({
+				index: steps.length,
+				type: "USER_INPUT",
+				status: "DONE",
+				text: text.slice(0, STEP_TEXT_CAP),
+				tool: "",
+				args: null,
+				output: "",
+			});
+		} else if (msg.role === "assistant") {
+			const text = contentText(msg.content).trim();
+			if (text) {
+				steps.push({
+					index: steps.length,
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					text: text.slice(0, STEP_TEXT_CAP),
+					tool: "",
+					args: null,
+					output: "",
+				});
+			}
+			const parts = Array.isArray(msg.content) ? msg.content : [];
+			for (const c of parts) {
+				if (c?.type !== "toolCall") continue;
+				const idx = steps.length;
+				steps.push({
+					index: idx,
+					type: "GENERIC",
+					status: "DONE",
+					text: "",
+					tool: String(c.name ?? ""),
+					args: c.arguments ?? {},
+					output: "",
+				});
+				if (c.id) pendingCalls.set(c.id, idx);
+			}
+		} else if (msg.role === "toolResult") {
+			const out = contentText(msg.content).slice(0, STEP_TEXT_CAP);
+			const status = msg.isError ? "ERROR" : "DONE";
+			const callIdx = msg.toolCallId ? pendingCalls.get(msg.toolCallId) : undefined;
+			if (callIdx !== undefined && steps[callIdx]) {
+				steps[callIdx].output = out;
+				steps[callIdx].status = status;
+				pendingCalls.delete(msg.toolCallId);
+			} else {
+				steps.push({
+					index: steps.length,
+					type: "GENERIC",
+					status,
+					text: "",
+					tool: String(msg.toolName ?? ""),
+					args: null,
+					output: out,
+				});
+			}
+		}
+	}
+	return steps;
+}
+
+/** Filter trajectory steps by min_index, max_index, types, tools, and trailing `last`. */
+export function filterTrajectory(steps, { last, types, tools, min_index, max_index } = {}) {
+	let out = steps;
+	if (typeof min_index === "number") out = out.filter((s) => s.index >= min_index);
+	if (typeof max_index === "number") out = out.filter((s) => s.index <= max_index);
+	if (Array.isArray(types) && types.length) {
+		const want = new Set(types.map((t) => String(t).toUpperCase()));
+		out = out.filter((s) => want.has(s.type));
+	}
+	if (Array.isArray(tools) && tools.length) {
+		const want = new Set(tools.map((t) => String(t)));
+		out = out.filter((s) => s.tool && want.has(s.tool));
+	}
+	if (typeof last === "number" && last > 0) out = out.slice(-Math.floor(last));
+	return out;
+}
+
+function globToRegExp(glob) {
+	const esc = String(glob || "*").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, ".*").replace(/\*/g, "[^/\\\\]*").replace(/\?/g, ".");
+	return new RegExp(`(^|[\\\\/])${esc}$`, "i");
+}
+
+function walkFiles(rootDir, baseCwd, maxFiles = 2000) {
+	const out = [];
+	const stack = [rootDir];
+	while (stack.length && out.length < maxFiles) {
+		const dir = stack.pop();
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const ent of entries) {
+			if (ent.name === ".git" || ent.name === "node_modules") continue;
+			const full = join(dir, ent.name);
+			if (ent.isDirectory()) {
+				stack.push(full);
+			} else if (ent.isFile()) {
+				out.push({ full, rel: relative(baseCwd, full).replace(/\\/g, "/") });
+				if (out.length >= maxFiles) break;
+			}
+		}
+	}
+	return out.sort((a, b) => a.rel.localeCompare(b.rel));
+}
+
+/**
+ * Execute a read-only local tool directly from a workflow script after checking Ferry permissions.
+ * Returns `{ ok: true, result }` or `{ ok: false, denied: boolean, error: string }`.
+ */
+export async function executeSafeTool(name, args = {}, { cfg = {}, cwd = process.cwd() } = {}) {
+	const tool = String(name ?? "").trim();
+	if (!SAFE_CALL_TOOLS.has(tool)) {
+		return {
+			ok: false,
+			denied: true,
+			error: `Tool "${tool}" is not allowed via call_tool (allowed read-only tools: ${[...SAFE_CALL_TOOLS].join(", ")}).`,
+		};
+	}
+	if (tool === "office_read" && args.out) {
+		return {
+			ok: false,
+			denied: true,
+			error: 'call_tool("office_read") does not allow writing files with `out`; use an agent instead.',
+		};
+	}
+	const input = { ...args };
+	if (input.path !== undefined) input.path = String(input.path);
+	const verdict = decide({
+		tool,
+		input,
+		mode: cfg.mode || "default",
+		cwd,
+		rules: loadRules(cwd),
+		blockedPaths: cfg.blockedPaths ?? [],
+	});
+	if (verdict.action !== "allow") {
+		return {
+			ok: false,
+			denied: true,
+			error: verdict.reason || `Tool "${tool}" requires approval or is denied (${verdict.action}).`,
+		};
+	}
+	try {
+		if (tool === "read") {
+			if (!input.path) return { ok: false, denied: false, error: "read requires `path`." };
+			const file = resolve(cwd, input.path);
+			const raw = readFileSync(file, "utf8");
+			const lines = raw.split(/\r?\n/);
+			const offset = Math.max(1, Number(input.offset) || 1);
+			const limit = Math.max(1, Math.min(Number(input.limit) || 400, 2000));
+			const slice = lines.slice(offset - 1, offset - 1 + limit).join("\n");
+			const capped = Buffer.byteLength(slice) > READ_BYTES_CAP
+				? `${Buffer.from(slice).subarray(0, READ_BYTES_CAP).toString("utf8")}\n...(truncated at 64 KB)`
+				: slice;
+			return { ok: true, result: capped };
+		}
+		if (tool === "ls") {
+			const dir = resolve(cwd, input.path || ".");
+			const entries = readdirSync(dir, { withFileTypes: true })
+				.map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+				.sort();
+			return { ok: true, result: entries };
+		}
+		if (tool === "find") {
+			const dir = resolve(cwd, input.path || ".");
+			const re = input.pattern ? globToRegExp(input.pattern) : null;
+			const max = Math.max(1, Math.min(Number(input.max) || 500, 2000));
+			const blocked = cfg.blockedPaths ?? [];
+			const files = walkFiles(dir, cwd, 4000)
+				.filter((f) => (!re || re.test(f.rel)) && !blockedHit(f.rel, blocked, false))
+				.slice(0, max)
+				.map((f) => f.rel);
+			return { ok: true, result: files };
+		}
+		if (tool === "grep") {
+			if (!input.pattern) return { ok: false, denied: false, error: "grep requires `pattern`." };
+			const target = resolve(cwd, input.path || ".");
+			const flags = input.ignoreCase ? "i" : "";
+			const rx = new RegExp(String(input.pattern), flags);
+			const globRe = input.glob ? globToRegExp(input.glob) : null;
+			const max = Math.max(1, Math.min(Number(input.max) || 200, 1000));
+			const blocked = cfg.blockedPaths ?? [];
+			const st = statSync(target);
+			const files = (st.isFile()
+				? [{ full: target, rel: relative(cwd, target).replace(/\\/g, "/") }]
+				: walkFiles(target, cwd, 2000).filter((f) => (!globRe || globRe.test(f.rel)))
+			).filter((f) => !blockedHit(f.rel, blocked, false));
+			const matches = [];
+			for (const f of files) {
+				if (matches.length >= max) break;
+				let buf;
+				try {
+					buf = readFileSync(f.full);
+				} catch {
+					continue;
+				}
+				if (buf.length > 2 * 1024 * 1024 || buf.includes(0)) continue; // skip large/binary
+				const lines = buf.toString("utf8").split(/\r?\n/);
+				for (let i = 0; i < lines.length && matches.length < max; i++) {
+					if (rx.test(lines[i])) {
+						matches.push({ file: f.rel, line: i + 1, text: lines[i].slice(0, 300) });
+					}
+				}
+			}
+			return { ok: true, result: matches };
+		}
+		if (tool === "office_read") {
+			if (!input.path) return { ok: false, denied: false, error: "office_read requires `path`." };
+			const file = resolve(cwd, input.path);
+			const text = await readOffice(file, input);
+			return { ok: true, result: text };
+		}
+		return { ok: false, denied: true, error: `Unsupported tool "${tool}".` };
+	} catch (e) {
+		return { ok: false, denied: false, error: String(e?.message ?? e) };
+	}
+}
 
 /** Discover saved `.py` workflows in user and project folders (project wins on name collision). */
 export function discoverWorkflows(cwd = process.cwd()) {
@@ -217,6 +462,7 @@ export async function runWorkflow({
 	const logs = [];
 	let currentPhase = "";
 	const handlers = deps.handlers ?? defaultAgentHandlers(cfg, ctx, runCwd, signal);
+	const trajectorySteps = snapshotTrajectory(deps.trajectoryBranch ?? ctx?.sessionManager?.getBranch?.() ?? []);
 
 	const server = createServer(async (req, res) => {
 		const send = (status, obj) => {
@@ -238,6 +484,17 @@ export async function runWorkflow({
 				logs.push(`=== Phase: ${currentPhase} ===`);
 				onProgress?.({ phase: currentPhase, logs: [...logs] });
 				return send(200, { ok: true });
+			}
+			if (req.url === "/rpc/trajectory") {
+				const steps = filterTrajectory(trajectorySteps, body);
+				return send(200, { steps });
+			}
+			if (req.url === "/rpc/call_tool") {
+				const r = deps.callTool
+					? await deps.callTool(body.name, body.args ?? {}, { cfg, cwd: runCwd })
+					: await executeSafeTool(body.name, body.args ?? {}, { cfg, cwd: runCwd });
+				if (!r.ok) return send(r.denied ? 403 : 400, { error: r.error, denied: Boolean(r.denied) });
+				return send(200, { result: r.result });
 			}
 			if (req.url === "/rpc/agent_run") {
 				const out = await handlers.runOnce(body);
