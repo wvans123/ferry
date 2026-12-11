@@ -39,5 +39,19 @@ test("the main agent says what it does while it works; both agents batch calls, 
 		assert.match(p, /Once checks pass, stop immediately/);
 		assert.match(p, /belong to the user/);
 		assert.match(p, /The final reply must make sense on its own/);
+		assert.match(p, /Prioritize technical accuracy and truth over agreeing with the user/);
+		assert.match(p, /trace symbol definitions, callers, and cross-references/);
+		assert.match(p, /Never loop more than 3 times fixing the same/);
+		assert.match(p, /Leave unrelated pre-existing failures untouched/);
 	}
+});
+
+test("web prompt instructs immediate follow-through on cross-host web_fetch redirects", () => {
+	let handler;
+	createPrompt({}, {})({ on: (name, fn) => name === "before_agent_start" && (handler = fn) });
+	const o = { contextFiles: [], selectedTools: ["read", "web_fetch", "web_search"], hiddenTools: [],
+		toolSnippets: { read: "Read files", web_fetch: "Fetch URL" }, toolGuidelines: {}, promptGuidelines: [],
+		sections: {}, cwd: process.cwd() };
+	handler({ systemPromptOptions: o }, { cwd: process.cwd() });
+	assert.match(o.customPrompt, /redirect to another host or canonical URL, immediately fetch the target URL/);
 });

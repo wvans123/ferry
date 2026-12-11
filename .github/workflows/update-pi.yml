@@ -1,7 +1,7 @@
 name: follow pi updates
 
 # Every Monday (or by hand): if pi (the agent engine inside Ferry) has a new version, move Ferry to it, run every
-# test on Linux and Windows, and only when all pass, push branch claude/pi-<version> and open a pull request with pi's
+# test on Linux and Windows, and only when all pass, push branch ferry/pi-<version> and open a pull request with pi's
 # release notes. The owner reads them and merges; the next batched release ships it (Ferry's version is not bumped).
 # Nothing happens when that branch or a pull request for it already exists. If a test fails, no pull request is opened
 # and GitHub e-mails the repository owner about the failed run.
@@ -42,8 +42,8 @@ jobs:
           echo "pi=$want" >> "$GITHUB_OUTPUT"
           new=false
           if [ "$want" = "$have" ]; then echo "already on pi $want"
-          elif git ls-remote --exit-code --heads origin "claude/pi-$want" > /dev/null; then echo "branch claude/pi-$want already exists"
-          elif [ "$(gh pr list --head "claude/pi-$want" --state all --json number --jq length)" != 0 ]; then echo "a pull request for pi $want exists"
+          elif git ls-remote --exit-code --heads origin "ferry/pi-$want" > /dev/null; then echo "branch ferry/pi-$want already exists"
+          elif [ "$(gh pr list --head "ferry/pi-$want" --state all --json number --jq length)" != 0 ]; then echo "a pull request for pi $want exists"
           else new=true; fi
           echo "new=$new" >> "$GITHUB_OUTPUT"
 
@@ -91,7 +91,7 @@ jobs:
       - run: npm install
       - name: push a branch and open a pull request
         run: |
-          branch="claude/pi-$PI"
+          branch="ferry/pi-$PI"
           notes="https://github.com/earendil-works/pi/releases/tag/v$PI"
           run="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           git config user.name "github-actions[bot]"
