@@ -34,7 +34,6 @@ from . import PROTOCOL, __version__
 from .config import STALL_DEFAULT, Config, provider_labels, refresh_models
 from .devices import Devices
 from . import globalmem
-from . import memreview
 from . import remote
 from . import report as reports
 from . import search as web_search
@@ -46,8 +45,8 @@ from .usage import cost as usage_cost
 from .fit import anthropic_answer, openai_answer, summarize, summary_prompt
 from .responses import chat_lines, from_responses, responses_url, to_responses
 from .pool import RETRY_STATUSES, RETRY_WAIT_S, TRANSIENT_STATUSES, Pool, groups, retry_delay
-from .prompt import (adapt_params, add_cache_marks, apply_rules, cap_upstream, estimate_tokens, load_rules, overflow_message,
-                     restore_cache_marks, summary_rules, wants_cache_marks)
+from .prompt import (adapt_params, add_cache_marks, cap_upstream, estimate_tokens, overflow_message,
+                     restore_cache_marks, wants_cache_marks)
 from .store import BaseMismatch, MissingBlobs, Store
 
 
@@ -219,11 +218,6 @@ def prompt_part_bytes(payload: dict) -> dict[str, int]:
         elif isinstance(value, list):
             stack.extend(value)
     return counts
-
-
-def without_placeholder_note(rules: str) -> str:
-    """Rule files written before 0.26 still tell the model about redaction placeholders, which no longer exist."""
-    return "\n".join(l for l in rules.splitlines() if "[FERRY-...]" not in l).strip()
 
 
 async def pass_sse(lines, usage_out: dict, state: dict | None = None):
@@ -923,11 +917,6 @@ def create_app(cfg: Config) -> FastAPI:
             return api_changed(request, "openai", model)
 
         project = unquote(request.headers.get("x-ferry-project", ""))  # sent URL-encoded: folder names can be Chinese
-        rules = load_rules(cfg.rules_dir, project)
-        rules = without_placeholder_note(rules)
-        if purpose == "summary":
-            rules = f"{rules}\n\n{summary_rules(cfg.rules_dir)}".strip()
-        apply_rules(payload, rules)
         user = request.state.user
         trimmed, size = cap_upstream(payload, cfg.max_upstream_bytes)
         if cfg.max_upstream_bytes and size > cfg.max_upstream_bytes:
@@ -1185,14 +1174,6 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"type": "error", "error": {"type": "authentication_error", "message":
                                  f"the Ferry server has no API key for model {model.id}: add it on the admin page"}}, status_code=503)
         project = unquote(request.headers.get("x-ferry-project", ""))
-        rules = without_placeholder_note(load_rules(cfg.rules_dir, project))
-        if purpose == "summary":
-            rules = f"{rules}\n\n{summary_rules(cfg.rules_dir)}".strip()
-        if rules:  # after the client's own (cached) system prompt
-            system = payload.get("system") or []
-            if isinstance(system, str):
-                system = [{"type": "text", "text": system}]
-            payload["system"] = [*system, {"type": "text", "text": f"<server-rules>\n{rules}\n</server-rules>"}]
         tokens_est = estimate_tokens(payload)
         limit = limit_of(model)
         if purpose == "summary":
@@ -1385,7 +1366,6 @@ def create_app(cfg: Config) -> FastAPI:
     reports.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     web_search.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     side.mount(app, cfg, client, lambda **row: write(audit_log, **row), lambda: live.store, key, limit_of)
-    memreview.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     console_link = remote.mount(app, cfg, lambda **row: write(audit_log, **row))
     watchdog.mount(app, cfg, lambda **row: write(audit_log, **row), console_link)
     return app

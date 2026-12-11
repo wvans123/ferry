@@ -502,10 +502,7 @@ def load_default() -> Config:
     Everything lives in ~/.ferry-server (override with FERRY_SERVER_HOME, e.g. D:\\ferry\\server).
     """
     home = server_home()
-    (home / "rules").mkdir(parents=True, exist_ok=True)
-    rules = home / "rules" / "_global.md"
-    if not rules.exists():
-        rules.write_text(DEFAULT_RULES, encoding="utf-8")
+    home.mkdir(parents=True, exist_ok=True)
     secret = os.environ.get("FERRY_SECRET") or _persistent_secret(home / "secret")
     token = os.environ.get("FERRY_TOKEN") or _persistent_secret(home / "token")
     settings_file = home / "server.toml"
@@ -523,7 +520,7 @@ def load_default() -> Config:
         host="127.0.0.1",
         port=int(os.environ.get("FERRY_PORT", 8787)),
         data_dir=home / "data",
-        rules_dir=home / "rules",
+        rules_dir=None,
         secret=secret,
         users={token: "local"},
         max_upstream_bytes=int(env("FERRY_MAX_UPSTREAM_BYTES") or saved.get("max_upstream_bytes", 0)),

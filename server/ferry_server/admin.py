@@ -334,8 +334,6 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
         cfg.users[new] = "local"
         return status()
 
-    FILES = {"rules": lambda: (cfg.rules_dir / "_global.md") if cfg.rules_dir else None}
-
     # ---------- devices: one token per computer ----------
 
     def login_url() -> str:
@@ -397,25 +395,6 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
         if not allowed(request, True):
             return denied()
         return {"ok": globalmem.delete(cfg.data_dir, user, name)}
-
-    @app.get("/admin/api/file/{name}")
-    async def get_file(name: str, request: Request):
-        if not allowed(request) or name not in FILES:
-            return denied()
-        f = FILES[name]()
-        return {"text": f.read_text(encoding="utf-8") if f and f.exists() else "", "path": str(f or "")}
-
-    @app.put("/admin/api/file/{name}")
-    async def put_file(name: str, request: Request):
-        if not allowed(request, True) or name not in FILES:
-            return denied()
-        f = FILES[name]()
-        if not f:
-            return JSONResponse({"error": "not available in this mode"}, 400)
-        text = (await body(request)).get("text", "")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text, encoding="utf-8")
-        return {"ok": True}
 
     @app.put("/admin/api/autostart")
     async def autostart(request: Request):
@@ -674,45 +653,6 @@ def mount_admin(app: FastAPI, cfg: Config, live, rebuild, run_check, access_log:
             write(audit_log, event="resource_commit", user=user, device="Server admin", project=project,
                   revision=result["revision"])
         return result
-
-    # ---------- prompts ----------
-
-    def projects_seen() -> list[str]:
-        names = {a.get("project") for a in _tail_jsonl(audit_log, 2_000_000) if a.get("event") == "chat"}
-        if cfg.rules_dir and cfg.rules_dir.is_dir():
-            names |= {f.stem for f in cfg.rules_dir.glob("*.md") if not f.stem.startswith("_")}
-        return sorted(n for n in names if n)
-
-    def prompt_file(name: str) -> Path | None:
-        if not cfg.rules_dir:
-            return None
-        if name in ("_global", "_summary"):
-            return cfg.rules_dir / f"{name}.md"
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
-        return cfg.rules_dir / f"{safe}.md" if safe and not safe.startswith("_") else None
-
-    @app.get("/admin/api/prompts")
-    async def get_prompts(request: Request):
-        if not allowed(request):
-            return denied()
-        read = lambda n: (prompt_file(n).read_text(encoding="utf-8") if prompt_file(n) and prompt_file(n).exists() else "")
-        return {"global": read("_global"), "summary": read("_summary"),
-                "projects": [{"name": n, "text": read(n)} for n in projects_seen()]}
-
-    @app.put("/admin/api/prompts/{name}")
-    async def put_prompt(name: str, request: Request):
-        if not allowed(request, True):
-            return denied()
-        f = prompt_file(name)
-        if not f:
-            return JSONResponse({"error": "这个名字不能用"}, 400)
-        text = (await body(request)).get("text", "")
-        f.parent.mkdir(parents=True, exist_ok=True)
-        if text.strip():
-            f.write_text(text.strip() + "\n", encoding="utf-8")
-        else:
-            f.unlink(missing_ok=True)
-        return {"ok": True}
 
     # ---------- call records ----------
 

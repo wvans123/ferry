@@ -7,7 +7,7 @@
 // computer you log in from (your preferences, your terms). The two folders above stay on this computer.
 //
 // Each folder has MEMORY.md, an index with one line per memory (newest first), and one Markdown file per memory,
-// which starts with a small header (`updated: 2026-11-06`, and `pinned: true` for one that /memory tidy must leave alone).
+// which starts with a small header (`updated: 2026-11-06`).
 // Only the two indexes go into the system prompt; the model reads a memory when its line looks relevant.
 // The model writes memories with the `memory` tool, which can touch nothing outside these folders.
 import { unwrap } from "./text.mjs";
@@ -30,11 +30,7 @@ export function projectDir(cwd) {
 	return join(MEMORY_ROOT, "projects", `${name}-${hash}`);
 }
 
-/** In a Paperclip team, each member also has a memory of its own (the project memory is the team's shared one). */
-const teamMember = () => (process.env.PAPERCLIP_AGENT_ID ?? "").replace(/[^\w-]+/g, "").slice(0, 64);
-
 export function scopeDir(scope, cwd) {
-	if (scope === "role" && teamMember()) return join(projectDir(cwd), "roles", teamMember());
 	return scope === "user" ? join(MEMORY_ROOT, "user") : projectDir(cwd);
 }
 
@@ -67,7 +63,7 @@ export function indexFullNote(dir) {
 	if (lines < INDEX_MAX_LINES * 0.8 && Buffer.byteLength(text) < INDEX_MAX_BYTES * 0.8) return "";
 	return `\n(This index is nearly full: ${lines} lines, ${Math.round(Buffer.byteLength(text) / 1024)} KB; only the first ` +
 		`${INDEX_MAX_LINES} lines or 16 KB are shown. When a task gives you a moment, merge memories that cover the same ` +
-		"point and delete stale ones. The user can also run /memory tidy.)";
+		"point and delete stale ones.)";
 }
 
 function writeIndexLine(dir, name, description) {
@@ -237,13 +233,6 @@ that belongs in the project scope, which stays on this computer. When a memory f
 export function memorySection(cwd, g = global) {
 	const user = loadIndex(scopeDir("user", cwd));
 	const project = loadIndex(scopeDir("project", cwd));
-	const team = teamMember() ? `
-
-${unwrap(`You are one member of a team. The project memory is shared by the whole team: save there what every member should
-know. A third scope, role, is yours alone: how you do your part of the work, what you learned doing it.`)}
-
-Your own (role) memory index:
-${loadIndex(scopeDir("role", cwd)) || "(empty)"}${indexFullNote(scopeDir("role", cwd))}` : "";
 	const glob = g.enabled ? `${GLOBAL_GUIDE}
 
 Global memory index (on the Ferry server, all computers):
@@ -255,16 +244,16 @@ User memory index (this computer):
 ${user || "(empty)"}${indexFullNote(scopeDir("user", cwd))}
 
 Project memory index (${basename(cwd)}):
-${project || "(empty)"}${indexFullNote(scopeDir("project", cwd))}${team}`;
+${project || "(empty)"}${indexFullNote(scopeDir("project", cwd))}`;
 }
 
 const Params = Type.Object({
 	action: StringEnum(["save", "read", "delete", "list"], {
 		description: "save: create a memory (an existing name needs replace: true); read: show one memory (or the index without name); delete; list: both indexes",
 	}),
-	scope: Type.Optional(StringEnum(["user", "project", "role", "global"], {
-		description: "user: every project on this computer; project: this folder only (in a team: shared by all members); " +
-			"role: yours alone, only in a team; global: on the Ferry server, every computer of the user (only if it is on). Default project." })),
+	scope: Type.Optional(StringEnum(["user", "project", "global"], {
+		description: "user: every project on this computer; project: this folder only; " +
+			"global: on the Ferry server, every computer of the user (only if it is on). Default project." })),
 	name: Type.Optional(Type.String({ description: "Short file name, e.g. test-database or prefers-chinese-replies" })),
 	description: Type.Optional(Type.String({ description: "save: one line for the index, saying when this memory is useful" })),
 	content: Type.Optional(Type.String({ description: "save: the memory itself, in Markdown. Keep it short. For a rule: the rule, then a Why: line and a How to apply: line." })),
@@ -277,14 +266,13 @@ const exists = (scope, name, old) => `A ${scope} memory named "${name}" already 
 	'Merge what is still true in it into your new content and save again with replace: true, or save under another name.';
 
 function runMemory(params, cwd) {
-	const scope = params.scope === "user" ? "user" : params.scope === "role" && teamMember() ? "role" : "project";
+	const scope = params.scope === "user" ? "user" : "project";
 	const dir = scopeDir(scope, cwd);
 	const name = slug(params.name);
 	const text = (t) => ({ content: [{ type: "text", text: t }], details: { action: params.action, scope, name } });
 
 	if (params.action === "list") {
-		return text(`User memory:\n${loadIndex(scopeDir("user", cwd)) || "(empty)"}\n\nProject memory:\n${loadIndex(scopeDir("project", cwd)) || "(empty)"}` +
-			(teamMember() ? `\n\nYour own (role) memory:\n${loadIndex(scopeDir("role", cwd)) || "(empty)"}` : ""));
+		return text(`User memory:\n${loadIndex(scopeDir("user", cwd)) || "(empty)"}\n\nProject memory:\n${loadIndex(scopeDir("project", cwd)) || "(empty)"}`);
 	}
 	if (params.action === "read") {
 		if (!name) return text(loadIndex(dir) || `(no ${scope} memories yet)`);
@@ -329,10 +317,8 @@ export function describeMemory(cwd) {
 		`Project memory (${count(p)}): ${p}`,
 		loadIndex(p) || "  (empty)",
 		"",
-		"They are plain Markdown files: edit or delete them in any editor (a \"pinned: true\" line in a file's header keeps",
-		"/memory tidy away from it). Ask the agent to remember or forget something, run /memory tidy to merge and clean up,",
-		"/memory distill to learn from what keeps coming up in past conversations (you confirm each change), or turn memory",
-		"off with: ferry config set memory false",
+		"They are plain Markdown files: edit or delete them in any editor. Ask the agent to remember or forget something,",
+		"or turn memory off with: ferry config set memory false",
 	].join("\n");
 }
 
@@ -364,12 +350,10 @@ export function createMemory(cfg) {
 			event.systemPromptOptions.sections.ferry_memory = memorySection(ctx?.cwd ?? process.cwd());
 		});
 		pi.registerCommand("memory", {
-			description: "Show what Ferry remembers; /memory <text> saves a note (for this project; /memory user <text>: all projects here; /memory global <text>: all your computers); /memory tidy: merge and clean up; /memory distill: learn from what keeps coming up in past conversations",
+			description: "Show what Ferry remembers; /memory <text> saves a note (for this project; /memory user <text>: all projects here; /memory global <text>: all your computers)",
 			handler: async (args, ctx) => {
 				const cwd = ctx.cwd ?? process.cwd();
 				let text = String(args ?? "").trim();
-				if (/^tidy$/i.test(text)) return cfg.memoryTidy ? cfg.memoryTidy(ctx) : tell(ctx, "/memory tidy needs a Ferry server");
-				if (/^distill$/i.test(text)) return cfg.memoryDistill ? cfg.memoryDistill(ctx) : tell(ctx, "/memory distill needs a Ferry server");
 				if (!text) {
 					const g = await refreshGlobal(cfg, true);
 					return tell(ctx, describeMemory(cwd) + (g.enabled ? `\n\nGlobal memory (on the Ferry server, all your computers; /memory global <text> saves one):\n${g.index || "  (empty)"}` : ""), "info");
