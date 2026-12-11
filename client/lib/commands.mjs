@@ -1,8 +1,9 @@
 // Slash commands and do-it-yourself resources.
 //
 // Ferry keeps the "/" list short. From pi: /new /resume /name /session /compact /model /quit and /mcp.
-// Ferry's own: /help /goal /tasks /loop /rewind /memory /skills /context /cost /status /config /report (goal, tasks, loop,
-// rewind, memory and report in their own files).
+// Registered here: /help /status /cost /context /config /grill /skills.
+// Other Ferry commands (/btw /goal /boost /swarm /run-workflow /teamwork /tasks /loop /phone /rewind /memory /sync /report)
+// live in their own modules (see HELP below).
 // Your own commands, as Markdown files (the file name is the command; $ARGUMENTS, $1, ${1:-default} take what
 // you type after it):
 //   <FERRY_HOME>/commands/*.md          everywhere
@@ -29,13 +30,13 @@ Conversation   /new  start a new one          /resume  go back to an earlier one
                /btw <question>  ask a side question, also while the agent works; not added to the conversation
 Work           /goal <objective>  keep working until it is done (/goal pause | resume | clear | budget)
                /boost <problem>   depth-first adversarial falsification loop (/boost status | stop)
-               /swarm <task>      parallel peer-to-peer board workers (/swarm status | board | stop)
+               /swarm <task>      parallel peer-to-peer board workers (/swarm status | board | inspect | stop)
                /run-workflow      Python scripted multi-agent pipeline (/run-workflow list | <name>)
                /teamwork <obj>    milestone campaign with Audit Gates (/teamwork status | resume | pause)
                /grill [what]  align on structure and choices   /tasks  background commands and subagents
                /loop [5m] <what>  do this every so often while the window is open (/loop stop [n])
                /phone  push this session's console to the phone: watch, steer, pause the goal, new tasks (/phone off)
-Knowledge      /memory  what Ferry remembers; /memory <text> saves a note (/memory user <text> for all projects)
+Knowledge      /memory  show local memories; /memory search <q> searches all; /memory [user] <text> saves a note
                /skills  what the agent knows   /sync  upload or install skills (/sync upload | install | web)
 Information    /context [size]  how full the context is; with a size (400k, 1m, auto) change it
                /cost  tokens and money       /status  server, model, settings, and a quick check
