@@ -482,6 +482,7 @@ async function run(args) {
 				makeSync: () => createSyncProvider(cfg, models, { purpose: "subagent" }) }), hidden: true },
 			{ name: "ferry-workflow", factory: (await import("../lib/workflow.mjs")).createWorkflow(cfg), hidden: true },
 			{ name: "ferry-swarm", factory: (await import("../lib/swarm.mjs")).createSwarm(cfg), hidden: true },
+			{ name: "ferry-boost", factory: (await import("../lib/boost.mjs")).createBoost(cfg), hidden: true },
 			{ name: "ferry-brand", factory: createBrand(cfg, VERSION, newerRelease(cfg)), hidden: true },
 			{ name: "ferry-title", factory: createTitle(permState), hidden: true },
 			{ name: "ferry-side", factory: (await import("../lib/side.mjs")).createSide(cfg), hidden: true },

@@ -96,6 +96,7 @@ export const DEFAULTS = {
 	goalBudget: "0", // token budget for /goal, e.g. "2m"; "0" = none (the turn limit still applies)
 	goalMaxTurns: 100, // /goal stops after this many turns and reports progress
 	goalReview: true, // an "achieved" /goal report is checked by an independent review subagent that has seen none of the work
+	boostMaxRounds: 4, // max adversarial falsification rounds in /boost before pausing with open counterexamples
 	updateCheck: true, // once a day, tell you when a newer Ferry is on GitHub
 	notify: true, // a beep / Windows notification when a request took longer than notifyAfterSeconds
 	notifyAfterSeconds: 30,
@@ -172,7 +173,8 @@ export const ADVANCED_SETTINGS = {
 	chunkBytes: ["number", "largest conversation upload body, in bytes (default 128 KiB, 8 KiB to 512 KiB; larger content goes up in parts; gets smaller when the network stops a request)"],
 	trimOldOutputs: ["string", "once the context is this big (e.g. 80k), old long tool outputs and old long write / command texts are left out, a batch at a time; 0 = never"],
 	batchNudge: ["number", "after this many replies in a row with one small look-up each, the agent is reminded to ask for several at once (0 = never)"],
-	maxParallel: ["number", "how many subagents may run at the same time (task, task_batch); the rest wait"],
+	maxParallel: ["number", "how many subagents may run at the same time (task, task_batch, run_workflow, /swarm); the rest wait"],
+	boostMaxRounds: ["number", "most adversarial falsification rounds /boost runs before stopping with open counterexamples"],
 	advisor: ["boolean", "let the agent ask a stronger model for a review (advisor tool, costs one model call each time); only when the server has an advisor model"],
 	recap: ["boolean", "after a long request, put a one-sentence recap of the work (made by the server) in the phone notification and the status line; off: a plain \"Done\""],
 	wakeOnJobEnd: ["boolean", "when a background subagent or command ends, the agent takes the result up at once, even if it had finished (false: it hears with your next message)"],
