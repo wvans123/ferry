@@ -483,6 +483,7 @@ async function run(args) {
 			{ name: "ferry-workflow", factory: (await import("../lib/workflow.mjs")).createWorkflow(cfg), hidden: true },
 			{ name: "ferry-swarm", factory: (await import("../lib/swarm.mjs")).createSwarm(cfg), hidden: true },
 			{ name: "ferry-boost", factory: (await import("../lib/boost.mjs")).createBoost(cfg), hidden: true },
+			{ name: "ferry-teamwork", factory: (await import("../lib/teamwork.mjs")).createTeamwork(cfg), hidden: true },
 			{ name: "ferry-brand", factory: createBrand(cfg, VERSION, newerRelease(cfg)), hidden: true },
 			{ name: "ferry-title", factory: createTitle(permState), hidden: true },
 			{ name: "ferry-side", factory: (await import("../lib/side.mjs")).createSide(cfg), hidden: true },

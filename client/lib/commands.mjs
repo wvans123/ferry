@@ -28,13 +28,15 @@ Conversation   /new  start a new one          /resume  go back to an earlier one
                /rewind  go back to one of your messages: conversation, files, or both
                /btw <question>  ask a side question, also while the agent works; not added to the conversation
 Work           /goal <objective>  keep working until it is done (/goal pause | resume | clear | budget)
+               /boost <problem>   depth-first adversarial falsification loop (/boost status | stop)
+               /swarm <task>      parallel peer-to-peer board workers (/swarm status | board | stop)
+               /run-workflow      Python scripted multi-agent pipeline (/run-workflow list | <name>)
+               /teamwork <obj>    milestone campaign with Audit Gates (/teamwork status | resume | pause)
                /grill [what]  align on structure and choices   /tasks  background commands and subagents
                /loop [5m] <what>  do this every so often while the window is open (/loop stop [n])
                /phone  push this session's console to the phone: watch, steer, pause the goal, new tasks (/phone off)
-Knowledge      /memory  what Ferry remembers;  /memory <text>  remember this (for this project;
-               /memory user <text> for all projects)      /skills  what the agent knows how to do
-               /memory tidy  clean up;  /memory distill  learn from what keeps coming up in past conversations
-               /sync  upload or install skills (with scripts/) to global or project (/sync upload | install)
+Knowledge      /memory  what Ferry remembers; /memory <text> saves a note (/memory user <text> for all projects)
+               /skills  what the agent knows   /sync  upload or install skills (/sync upload | install | web)
 Information    /context [size]  how full the context is; with a size (400k, 1m, auto) change it
                /cost  tokens and money       /status  server, model, settings, and a quick check
 Settings       /config  the useful settings   /model  pick a model   /mcp  MCP servers   /quit
