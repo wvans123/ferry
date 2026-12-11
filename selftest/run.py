@@ -508,9 +508,9 @@ def check_compact_mid_run(root: Path, work: Path) -> None:
         first = kinds.index("summary") if "summary" in kinds else -1
         asked = json.dumps(ups[first].get("messages", [])[:1]) if first >= 0 else ""
         ok = (code == 0 and "finished after the summary" in out and 0 < first and "agent" in kinds[first + 1:]
-              and "confidentiality" in asked and bases and len(bases) >= 2 and bases[-1] > 0
+              and "<server-rules>" not in asked and bases and len(bases) >= 2 and bases[-1] > 0
               and "mid-out.txt" in json.dumps(ups[-1]) and "just summarised" in json.dumps(ups[-1]))
-        return ok, (f"同一次请求做到一半，上下文到线就先写摘要（第 {first + 1} 个请求），摘要请求带着\"保留用户原话、保密要求、下一步\"的要求，"
+        return ok, (f"同一次请求做到一半，上下文到线就先写摘要（第 {first + 1} 个请求），服务端未插入 <server-rules>，"
                     "摘要后接着做完，摘要后再走一步，上传仍是增量（base 大于 0）" if ok else f"code={code} kinds={kinds} bases={bases} | {out[-300:]}")
 
     ok, detail = verdict({"compactLimit": "20k", "compactKeep": "2k"})
