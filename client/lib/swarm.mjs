@@ -16,13 +16,17 @@ import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { cleanOldFiles, FERRY_HOME, findFerryModel } from "./config.mjs";
-import { createGitWorktree, removeGitWorktree, withSlot } from "./subagent.mjs";
+import { createGitWorktree, createTranscript, discoverAgents, removeGitWorktree, withSlot } from "./subagent.mjs";
 import { promptWithRecovery } from "./upload.mjs";
 
 export const SWARMS_DIR = join(FERRY_HOME, "swarms");
 const SWARM_SKILL = fileURLToPath(new URL("../skills/swarm/SKILL.md", import.meta.url));
 export const SWARM_TOOLS = ["swarm", "post_message", "read_board", "swarm_wait"];
 export const MAIN_CHANNEL = "main";
+export const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
+export const VERIFIER_BLOCKED_TOOLS = new Set(["write", "edit", "office_edit", "office_create", "image_create"]);
+const VERIFIER_TOOLS = ["read", "grep", "find", "ls", "office_read", "web_fetch", "web_search", "bash"];
+const FORK_MAX_BYTES = 20 * 1024;
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const CHANNEL_RE = /^[a-z][a-z0-9-]{0,23}$/;
 const RESERVED_NAMES = new Set(["all", "coordinator"]);
@@ -108,6 +112,132 @@ export function validateWorkerName(name) {
 	return s;
 }
 
+/** Hard tool_call guard ensuring a `verifier` worker can never edit product files. */
+export function verifierGuard(name = "verifier") {
+	return (pi) => pi.on("tool_call", (event) => {
+		if (!VERIFIER_BLOCKED_TOOLS.has(event.toolName)) return undefined;
+		return {
+			block: true,
+			reason: `Swarm worker "${name}" has role "verifier" and cannot modify files (${event.toolName}). ` +
+				"Post the concrete defect (file, line, reproduction) to the owning @author on the board instead.",
+		};
+	});
+}
+
+/** Resolve a swarm worker role into agent type, toolsOverride, default model, guard, and role guidance. */
+export function resolveRoleSpec(role, cwd) {
+	const raw = String(role || "worker").trim();
+	const key = raw.toLowerCase();
+	if (key === "worker" || key === "author") {
+		return {
+			role: key,
+			agent: "general",
+			toolsOverride: undefined,
+			defaultModel: "",
+			readOnlyWriteGuard: false,
+			extraPrompt: "",
+		};
+	}
+	if (key === "verifier") {
+		return {
+			role: "verifier",
+			agent: "review",
+			toolsOverride: VERIFIER_TOOLS,
+			defaultModel: "",
+			readOnlyWriteGuard: true,
+			extraPrompt:
+				"Role: independent verifier. You CANNOT edit or write product files; you may read files and run tests/builds/linters via bash. " +
+				"Verify claims against actual files and command output. If you find defects, post exact file/line/command evidence to the owning @author (not @coordinator). " +
+				"Post `@coordinator [done] <verified checks>` only when every check passes.",
+		};
+	}
+	if (key === "explorer" || key === "explore") {
+		return {
+			role: "explorer",
+			agent: "explore",
+			toolsOverride: undefined,
+			defaultModel: "",
+			readOnlyWriteGuard: true,
+			extraPrompt:
+				"Role: read-only codebase explorer. Search broadly first (grep/find), read only relevant line ranges, and post concise file:line findings on the board.",
+		};
+	}
+	if (key === "researcher" || key === "research") {
+		return {
+			role: "researcher",
+			agent: "research",
+			toolsOverride: undefined,
+			defaultModel: "",
+			readOnlyWriteGuard: true,
+			extraPrompt:
+				"Role: web/spec researcher. Gather primary sources with URLs and dates, keep facts separate from conclusions, and post concise findings on the board.",
+		};
+	}
+	const custom = discoverAgents(cwd).find((a) => a.name.toLowerCase() === key);
+	if (custom) {
+		return {
+			role: custom.name,
+			agent: custom,
+			toolsOverride: custom.tools ?? undefined,
+			defaultModel: custom.model || "",
+			readOnlyWriteGuard: false,
+			extraPrompt: custom.prompt ? `Custom agent role (${custom.name}):\n${custom.prompt}` : "",
+		};
+	}
+	throw new Error(`Unknown swarm role "${raw}". Use worker, author, verifier, explorer, researcher, or an agent from .ferry/agents/*.md.`);
+}
+
+const textOfContent = (content) => typeof content === "string"
+	? content
+	: (Array.isArray(content) ? content : [])
+		.map((c) => {
+			if (c?.type === "text") return c.text;
+			if (c?.type === "toolCall") return `[call ${c.name}(${JSON.stringify(c.arguments ?? {}).slice(0, 200)})]`;
+			if (c?.type === "image") return "[image]";
+			return "";
+		})
+		.filter(Boolean)
+		.join("\n");
+
+/** Format recent session branch entries into a compact bounded snapshot for warm-context `fork`. */
+export function formatBranchSnapshot(entries, maxBytes = FORK_MAX_BYTES) {
+	if (!Array.isArray(entries) || !entries.length) return "";
+	const blocks = [];
+	for (const e of entries) {
+		if (e?.type !== "message" || !e.message) continue;
+		const role = e.message.role;
+		if (role === "user") {
+			const t = textOfContent(e.message.content).trim();
+			if (t) blocks.push(`User: ${t.slice(0, 2000)}`);
+		} else if (role === "assistant") {
+			const t = textOfContent(e.message.content).trim();
+			if (t) blocks.push(`Assistant: ${t.slice(0, 2000)}`);
+		} else if (role === "toolResult") {
+			const t = textOfContent(e.message.content).trim().replace(/\s+/g, " ");
+			const name = e.message.toolName || "tool";
+			if (t) blocks.push(`Tool(${name}${e.message.isError ? " ERR" : ""}): ${t.slice(0, 500)}`);
+		}
+	}
+	// Keep the most recent blocks within maxBytes
+	const kept = [];
+	let bytes = 0;
+	for (let i = blocks.length - 1; i >= 0; i--) {
+		const b = blocks[i];
+		const len = Buffer.byteLength(b) + 2;
+		if (bytes + len > maxBytes && kept.length) break;
+		kept.push(b);
+		bytes += len;
+	}
+	kept.reverse();
+	return kept.join("\n\n");
+}
+
+function shortActivity(toolName, args) {
+	const a = args ?? {};
+	const raw = String(a.command ?? a.path ?? a.pattern ?? a.query ?? a.text ?? a.action ?? "").replace(/\s+/g, " ").trim();
+	return raw ? `${toolName} ${raw.length > 48 ? `${raw.slice(0, 48)}...` : raw}` : toolName;
+}
+
 // ---------- durable file-backed board ----------
 
 function atomicJson(file, obj) {
@@ -144,6 +274,11 @@ export class SwarmBoard {
 				repo_root: "",
 				added_by: "user",
 				killed: false,
+				steps: 0,
+				activity: "",
+				last_error: "",
+				forked_from: "",
+				transcript: "",
 			},
 		};
 		this.saveRoster();
@@ -269,6 +404,11 @@ export class SwarmBoard {
 			repo_root: spec.repo_root || "",
 			added_by: spec.added_by || "coordinator",
 			killed: false,
+			steps: 0,
+			activity: "",
+			last_error: "",
+			forked_from: spec.forked_from || "",
+			transcript: spec.transcript || "",
 		};
 		this.saveRoster();
 		return this.members[name];
@@ -333,6 +473,11 @@ export class SwarmBoard {
 			last_post_seq: m.last_post_seq || 0,
 			channels: m.role === "coordinator" ? ["*"] : [MAIN_CHANNEL, ...(m.channels ?? [])],
 			workspace: m.worktree_path || m.workspace,
+			steps: m.steps || 0,
+			activity: m.activity || "",
+			last_error: m.last_error || "",
+			forked_from: m.forked_from || "",
+			transcript: m.transcript || "",
 		}));
 	}
 }
@@ -351,17 +496,25 @@ export function formatStatus(board) {
 	const live = rows.filter((r) => r.state !== "killed");
 	const killed = rows.length - live.length;
 	const head = `Swarm "${board.title || board.id}" (head #${board.head}, ${live.length} live${killed ? `, ${killed} killed` : ""})`;
-	const lines = live.map((r) =>
-		`  ${r.name.padEnd(18)} ${r.state.padEnd(8)} model=${r.model}  unread=${r.unread}  last=#${r.last_post_seq}  ch=${r.channels.join(",")}  ws=${r.workspace}`);
+	const lines = live.map((r) => {
+		const extra = [
+			r.steps ? `steps=${r.steps}` : "",
+			r.activity ? `now="${r.activity}"` : "",
+			r.forked_from ? `fork=${r.forked_from}` : "",
+			r.last_error ? `err="${r.last_error.slice(0, 60)}"` : "",
+		].filter(Boolean).join("  ");
+		return `  ${r.name.padEnd(16)} ${r.role.padEnd(11)} ${r.state.padEnd(8)} model=${r.model}  unread=${r.unread}  last=#${r.last_post_seq}  ch=${r.channels.join(",")}  ws=${r.workspace}${extra ? `  ${extra}` : ""}`;
+	});
 	return [head, ...lines].join("\n");
 }
 
 // ---------- worker prompt & runtime ----------
 
-function workerInstructions(name, addedBy, workspaceNote) {
+function workerInstructions(name, addedBy, workspaceNote, roleExtra = "") {
 	return [
 		`<swarm_worker>`,
 		`You are worker "${name}" in a Ferry multi-agent swarm (added by ${addedBy}).`,
+		roleExtra,
 		workspaceNote,
 		`Your tools include \`post_message\`, \`read_board\`, \`swarm_wait\`, and \`swarm\` (to spawn/manage helpers if your slice splits cleanly).`,
 		`Rules:`,
@@ -517,8 +670,59 @@ export class SwarmRuntime {
 		});
 	}
 
-	async addWorkers({ name, brief, model, workspace = "inherit", channels = [], n, tasks, addedBy = "coordinator" }) {
+	_extractForkContext(sourceName) {
+		const src = String(sourceName ?? "").trim();
+		if (!src) return "";
+		if (src === "coordinator") {
+			const entries = this.ctx?.sessionManager?.getBranch?.() ?? this.deps.getCoordinatorBranch?.() ?? [];
+			const snap = formatBranchSnapshot(entries, FORK_MAX_BYTES);
+			if (snap) return `<forked_context from="coordinator">\n${snap}\n</forked_context>`;
+			const recent = this.board.posts.slice(-20);
+			return recent.length ? `<forked_context from="coordinator">\n${formatPosts(recent)}\n</forked_context>` : "";
+		}
+		const m = this.board.members[src];
+		if (!m) throw new Error(`Cannot fork from unknown member "${src}".`);
+		const w = this.workers.get(src);
+		const branch = w?.session?.sessionManager?.getBranch?.() ?? w?.runner?.getBranch?.();
+		if (Array.isArray(branch) && branch.length) {
+			const snap = formatBranchSnapshot(branch, FORK_MAX_BYTES);
+			if (snap) return `<forked_context from="${src}">\n${snap}\n</forked_context>`;
+		}
+		if (m.transcript && existsSync(m.transcript)) {
+			const raw = readFileSync(m.transcript, "utf8");
+			const tail = Buffer.byteLength(raw) > FORK_MAX_BYTES
+				? `...(earlier transcript omitted)\n${raw.slice(-FORK_MAX_BYTES)}`
+				: raw;
+			if (tail.trim()) return `<forked_context from="${src}">\n${tail.trim()}\n</forked_context>`;
+		}
+		const authored = this.board.posts.filter((p) => p.agent === src || mentions(p.text, src)).slice(-20);
+		return authored.length ? `<forked_context from="${src}">\n${formatPosts(authored)}\n</forked_context>` : "";
+	}
+
+	inspectWorker(name, lines = 60) {
+		const m = this.board.members[name];
+		if (!m) throw new Error(`Unknown worker "${name}".`);
+		const header = [
+			`Worker "${m.name}" (role=${m.role}, state=${m.killed ? "killed" : m.state}, model=${m.model || "(default)"}, steps=${m.steps || 0})`,
+			m.activity ? `Current activity: ${m.activity}` : "",
+			m.last_error ? `Last error: ${m.last_error}` : "",
+			m.forked_from ? `Forked from: ${m.forked_from}` : "",
+			m.worktree_path ? `Worktree: ${m.worktree_path}` : "",
+		].filter(Boolean).join("\n");
+		if (m.transcript && existsSync(m.transcript)) {
+			const all = readFileSync(m.transcript, "utf8").split(/\r?\n/);
+			const tail = all.slice(-Math.max(10, Math.min(Number(lines) || 60, 400))).join("\n");
+			return `${header}\nTranscript (${m.transcript}):\n${tail}`;
+		}
+		const posts = this.board.posts.filter((p) => p.agent === name || mentions(p.text, name)).slice(-20);
+		return `${header}\nRecent board posts:\n${formatPosts(posts)}`;
+	}
+
+	async addWorkers({ name, brief, role = "worker", fork, model, workspace = "inherit", channels = [], n, tasks, addedBy = "coordinator" }) {
 		if (!brief || !String(brief).trim()) throw new Error("brief is required for swarm add.");
+		const roleSpec = resolveRoleSpec(role, this.cwd);
+		const forkSource = fork ? String(fork).trim() : "";
+		const forkContext = forkSource ? this._extractForkContext(forkSource) : "";
 		const slices = Array.isArray(tasks) && tasks.length
 			? tasks.map((t, i) => ({ name: `${name}-${i + 1}`, brief: `${brief}\n\nAssigned slice:\n${t}` }))
 			: (Number(n) > 1
@@ -531,7 +735,7 @@ export class SwarmRuntime {
 			let wt = null;
 			let workCwd = this.cwd;
 			let wsMode = workspace || "inherit";
-			if (wsMode === "share" || wsMode === "branch") {
+			if ((wsMode === "share" || wsMode === "branch") && !roleSpec.readOnlyWriteGuard) {
 				try {
 					wt = createGitWorktree(this.cwd, wName);
 					workCwd = wt.dir;
@@ -540,19 +744,27 @@ export class SwarmRuntime {
 					wt = null;
 					this.board.post("coordinator", `[note] worktree unavailable for ${wName} (${e.message}); falling back to inherit.`);
 				}
+			} else if (roleSpec.readOnlyWriteGuard) {
+				wsMode = "inherit";
 			}
+			const transcriptFile = join(this.board.dir, "workers", `${wName}.md`);
 			const member = this.board.addMember({
 				name: wName,
-				role: "worker",
-				model: model || "",
+				role: roleSpec.role,
+				model: model || roleSpec.defaultModel || "",
 				workspace: wsMode,
 				worktree_path: wt?.dir ?? "",
 				repo_root: wt?.repoRoot ?? "",
 				channels,
 				added_by: addedBy,
+				forked_from: forkSource,
+				transcript: transcriptFile,
 			});
 			const workerObj = {
 				name: wName,
+				roleSpec,
+				forkContext,
+				transcriptFile,
 				cwd: workCwd,
 				worktree: wt,
 				session: null,
@@ -565,12 +777,16 @@ export class SwarmRuntime {
 			this.workers.set(wName, workerObj);
 			// Post public brief on board, advancing cursor past startup chatter and waking the worker
 			const postCh = channels[0] || MAIN_CHANNEL;
-			const entry = this.board.post(addedBy, `@${wName} ${slice.brief}`, { channel: postCh });
+			const metaTag = [
+				roleSpec.role !== "worker" ? `[role:${roleSpec.role}]` : "",
+				forkSource ? `[fork:${forkSource}]` : "",
+			].filter(Boolean).join(" ");
+			const entry = this.board.post(addedBy, `@${wName}${metaTag ? ` ${metaTag}` : ""} ${slice.brief}`, { channel: postCh });
 			member.last_read_seq = entry.seq;
 			this.board.saveRoster();
 			this._notifyWaiters(entry);
 			this._wakeWorker(wName, slice.brief, entry.seq);
-			added.push({ name: wName, seq: entry.seq, workspace: wt?.dir || wsMode });
+			added.push({ name: wName, role: roleSpec.role, seq: entry.seq, workspace: wt?.dir || wsMode, forked_from: forkSource });
 		}
 		this._emitUpdate();
 		return added;
@@ -582,6 +798,8 @@ export class SwarmRuntime {
 			workerObj.runner = await this.deps.createWorkerRunner({
 				name: workerObj.name,
 				member,
+				roleSpec: workerObj.roleSpec,
+				forkContext: workerObj.forkContext,
 				board: this.board,
 				runtime: this,
 				cwd: workerObj.cwd,
@@ -593,26 +811,45 @@ export class SwarmRuntime {
 			? `You have an isolated git worktree at ${workerObj.cwd}. Commit your verified edits there before reporting [done].`
 			: `You share the working directory ${workerObj.cwd}. Touch ONLY the files you own.`;
 		const extFactory = (p) => this._registerBoardTools(p, workerObj.name);
+		const extraExtensions = [
+			...(workerObj.roleSpec?.readOnlyWriteGuard ? [{ name: "ferry-swarm-verifier-guard", factory: verifierGuard(workerObj.name) }] : []),
+			{ name: "ferry-swarm-worker", factory: extFactory },
+		];
 		const session = await this.cfg.openAgentSession({
-			agent: "general",
-			label: `swarm:${workerObj.name}`,
+			agent: workerObj.roleSpec?.agent ?? "general",
+			label: `swarm:${workerObj.name}(${member.role})`,
 			ctx: this.ctx,
 			cwd: workerObj.cwd,
-			extraExtensions: [{ name: "ferry-swarm-worker", factory: extFactory }],
+			extraExtensions,
 			extraTools: SWARM_TOOLS,
+			toolsOverride: workerObj.roleSpec?.toolsOverride,
 			modelOverride: member.model || undefined,
-			rolePrompt: workerInstructions(workerObj.name, member.added_by, wsNote),
+			rolePrompt: workerInstructions(workerObj.name, member.added_by, wsNote, workerObj.roleSpec?.extraPrompt),
 			disableBudgetGuard: true,
+		});
+		const transcript = createTranscript(workerObj.transcriptFile, `Swarm worker ${workerObj.name} (${member.role})`);
+		const unsubscribe = session.subscribe?.((ev) => {
+			if (ev.type === "tool_execution_start") {
+				member.steps = (member.steps || 0) + 1;
+				member.activity = shortActivity(ev.toolName, ev.args);
+				transcript.toolCall(ev.toolName, ev.args);
+				this._emitUpdate();
+			} else if (ev.type === "tool_execution_end") {
+				transcript.toolResult(ev.toolName, textOfContent(ev.result?.content), ev.isError);
+			} else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+				transcript.assistant(textOfContent(ev.message.content));
+			}
 		});
 		workerObj.session = session;
 		workerObj.runner = {
 			prompt: async (msg, sig) => {
+				transcript.task(msg);
 				const stop = () => session.abort().catch(() => {});
 				sig.addEventListener("abort", stop, { once: true });
 				try {
 					const left = await promptWithRecovery(session, msg, { aborted: () => sig.aborted });
 					if (left && !sig.aborted) {
-						this.post(workerObj.name, `@${member.added_by} [error] turn failed: ${left}`);
+						this._recordWorkerError(workerObj.name, member, left, transcript);
 					}
 				} finally {
 					sig.removeEventListener("abort", stop);
@@ -623,9 +860,28 @@ export class SwarmRuntime {
 				if (!found) throw new Error(`Unknown model "${modelId}"`);
 				await session.setModel?.(found);
 			},
-			dispose: () => session.dispose(),
+			dispose: () => {
+				try { unsubscribe?.(); } catch {}
+				session.dispose();
+			},
 		};
 		return workerObj.runner;
+	}
+
+	_recordWorkerError(name, member, errText, transcript = null) {
+		const msg = String(errText ?? "unknown error").trim();
+		member.last_error = msg.slice(0, 200);
+		this.board.saveRoster();
+		transcript?.error(msg);
+		if (QUOTA_RE.test(msg)) {
+			this.post(
+				name,
+				`@coordinator [quota] ${name} hit rate/quota limit (${msg.slice(0, 160)}). ` +
+					`Switch model via swarm{action:"model", name:"${name}", model:"..."}.`,
+			);
+		} else {
+			this.post(name, `@${member.added_by} [error] ${msg.slice(0, 300)}`);
+		}
 	}
 
 	_wakeWorker(name, initialBrief = null, initialSeq = 0) {
@@ -639,6 +895,7 @@ export class SwarmRuntime {
 		w.running = true;
 		w.pendingWake = false;
 		m.state = "working";
+		m.last_error = "";
 		this.board.saveRoster();
 		this._emitUpdate();
 
@@ -651,7 +908,8 @@ export class SwarmRuntime {
 					let promptText;
 					if (!w.started && initialBrief) {
 						w.started = true;
-						promptText = `Your assignment (#${initialSeq}):\n\n${initialBrief}\n\n` +
+						const forkPrefix = w.forkContext ? `${w.forkContext}\n\n` : "";
+						promptText = `${forkPrefix}Your assignment (#${initialSeq}):\n\n${initialBrief}\n\n` +
 							`Use \`post_message\` to coordinate and post \`@${m.added_by} [done] ...\` when finished.`;
 					} else {
 						const unread = this.board.read(name, { since: m.last_read_seq, limit: 50 });
@@ -663,12 +921,13 @@ export class SwarmRuntime {
 				});
 			} catch (e) {
 				if (!m.killed && !this.disposed) {
-					this.post(name, `@${m.added_by} [error] ${String(e?.message ?? e)}`);
+					this._recordWorkerError(name, m, e?.message ?? e);
 				}
 			} finally {
 				w.running = false;
 				if (!m.killed) {
 					m.state = "waiting";
+					m.activity = "";
 					this.board.saveRoster();
 				}
 				this._emitUpdate();
@@ -819,13 +1078,15 @@ export class SwarmRuntime {
 		p.registerTool({
 			name: "swarm",
 			label: "Swarm",
-			description: "Manage the swarm: title, add workers (with optional workspace:'share' git worktree, n/tasks sharding, channels), status, models, model switch, kill, or channel ops.",
-			promptSnippet: "Manage swarm workers, channels, and status",
+			description: "Manage the swarm: title, add workers (with role: worker|author|verifier|explorer|researcher|<custom>, optional fork from coordinator or a member, workspace:'share' git worktree, n/tasks sharding, channels), status, inspect, models, model switch, kill, or channel ops.",
+			promptSnippet: "Manage swarm workers, roles, channels, and status",
 			parameters: Type.Object({
-				action: StringEnum(["title", "add", "status", "models", "model", "kill", "channel"]),
+				action: StringEnum(["title", "add", "status", "inspect", "models", "model", "kill", "channel"]),
 				title: Type.Optional(Type.String({ description: "For title: short name for the swarm" })),
 				name: Type.Optional(Type.String({ description: "Worker name (or base name with n/tasks)" })),
 				brief: Type.Optional(Type.String({ description: "For add: self-contained public assignment posted on the board" })),
+				role: Type.Optional(Type.String({ description: "For add: worker|author (default), verifier (read+test only, cannot edit files), explorer, researcher, or custom .ferry/agents/*.md name" })),
+				fork: Type.Optional(Type.String({ description: "For add: carry warm context snapshot from 'coordinator' or an existing worker name" })),
 				model: Type.Optional(Type.String({ description: "Optional model id for add/model" })),
 				workspace: Type.Optional(StringEnum(["inherit", "share", "branch"])),
 				n: Type.Optional(Type.Number({ description: "For add: spawn n homogeneous copies (<name>-1..n)" })),
@@ -834,6 +1095,7 @@ export class SwarmRuntime {
 				op: Type.Optional(StringEnum(["create", "list", "subscribe", "unsubscribe", "archive"])),
 				channel: Type.Optional(Type.String({ description: "For channel ops: channel name" })),
 				topic: Type.Optional(Type.String({ description: "For channel create: short topic" })),
+				lines: Type.Optional(Type.Number({ description: "For inspect: tail lines from worker transcript (default 60)" })),
 			}),
 			execute: async (_id, params) => {
 				if (params.action === "title") {
@@ -845,6 +1107,10 @@ export class SwarmRuntime {
 				if (params.action === "status") {
 					return { content: [{ type: "text", text: formatStatus(this.board) }], details: { head: this.board.head } };
 				}
+				if (params.action === "inspect") {
+					if (!params.name) throw new Error("name is required for swarm inspect.");
+					return { content: [{ type: "text", text: this.inspectWorker(params.name, params.lines) }], details: { name: params.name } };
+				}
 				if (params.action === "models") {
 					const list = (this.ctx?.modelRegistry?.getAvailable?.() ?? []).map((m) => `${m.provider}/${m.id}`);
 					return { content: [{ type: "text", text: list.length ? `Available models:\n- ${list.join("\n- ")}` : "Using current session model." }], details: { models: list } };
@@ -853,6 +1119,8 @@ export class SwarmRuntime {
 					const added = await this.addWorkers({
 						name: params.name,
 						brief: params.brief,
+						role: params.role || "worker",
+						fork: params.fork,
 						model: params.model,
 						workspace: params.workspace || "inherit",
 						channels: params.channels || [],
@@ -860,7 +1128,7 @@ export class SwarmRuntime {
 						tasks: params.tasks,
 						addedBy: actorName,
 					});
-					const summary = added.map((a) => `@${a.name} (#${a.seq}, ws=${a.workspace})`).join(", ");
+					const summary = added.map((a) => `@${a.name} (${a.role}, #${a.seq}, ws=${a.workspace}${a.forked_from ? `, fork=${a.forked_from}` : ""})`).join(", ");
 					return { content: [{ type: "text", text: `Added ${added.length} worker(s): ${summary}` }], details: { added } };
 				}
 				if (params.action === "model") {
@@ -932,7 +1200,7 @@ export function createSwarm(cfg) {
 			const waiting = rows.filter((r) => r.state === "waiting").length;
 			const title = active.board.title || active.board.id;
 			const line = `Swarm: ${title}  |  #${active.board.head}  |  ${working} working, ${waiting} waiting` +
-				(rows.length ? `  [${rows.map((r) => `${r.name}:${r.state === "working" ? "●" : "○"}`).join(" ")}]` : "");
+				(rows.length ? `  [${rows.map((r) => `${r.name}${r.role !== "worker" ? `(${r.role})` : ""}:${r.state === "working" ? "●" : "○"}${r.steps ? `#${r.steps}` : ""}`).join(" ")}]` : "");
 			ctx.ui.setWidget("ferry-swarm", [line]);
 		};
 
@@ -995,7 +1263,7 @@ export function createSwarm(cfg) {
 		pi.on("session_shutdown", (_ev, ctx) => stopRuntime(ctx));
 
 		pi.registerCommand("swarm", {
-			description: "Run a multi-agent swarm (/swarm <task> | status | board [N] | stop)",
+			description: "Run a multi-agent swarm (/swarm <task> | status | board [N] | inspect <worker> [N] | stop)",
 			handler: async (raw, ctx) => {
 				currentCtx = ctx;
 				const text = String(raw ?? "").trim();
@@ -1008,6 +1276,15 @@ export function createSwarm(cfg) {
 					const posts = active.board.posts.slice(-n);
 					return tell(ctx, `Swarm board (${active.board.boardFile}, head #${active.board.head}):\n${formatPosts(posts)}`);
 				}
+				if (/^inspect\s+\S+(?:\s+\d+)?$/i.test(text)) {
+					if (!active) return tell(ctx, "No active swarm.");
+					const [, wName, nStr] = text.split(/\s+/);
+					try {
+						return tell(ctx, active.inspectWorker(wName, Number(nStr) || 60));
+					} catch (e) {
+						return tell(ctx, String(e?.message ?? e));
+					}
+				}
 				if (/^(stop|kill)$/i.test(text)) {
 					if (!active) return tell(ctx, "No active swarm.");
 					const dir = active.board.dir;
@@ -1017,7 +1294,7 @@ export function createSwarm(cfg) {
 				ensureRuntime(ctx);
 				pi.sendUserMessage(
 					`Start a /swarm for this task. First read the swarm coordinator skill (${SWARM_SKILL}), then name the swarm, ` +
-					`split independent work cleanly across right-sized named workers via \`swarm\`, coordinate via \`post_message\` / \`swarm_wait\` / \`read_board\`, ` +
+					`split independent work cleanly across right-sized named workers via \`swarm\` (with roles like author/verifier/explorer/researcher and optional fork), coordinate via \`post_message\` / \`swarm_wait\` / \`read_board\`, ` +
 					`integrate and verify, then kill finished workers and post a closing \`[done]\` line.\n\nTask:\n${text}`,
 				);
 			},

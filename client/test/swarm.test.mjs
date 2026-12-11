@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 process.env.FERRY_HOME = mkdtempSync(join(tmpdir(), "ferry-swarm-home-"));
 const {
+	QUOTA_RE,
 	SwarmBoard,
 	SwarmRuntime,
 	channelMentions,
+	formatBranchSnapshot,
 	formatStatus,
 	memberSees,
 	mentions,
 	mentionsIn,
+	resolveRoleSpec,
 	validateWorkerName,
+	verifierGuard,
 } = await import("../lib/swarm.mjs");
 
 test("mentions and channelMentions follow Antigravity word-boundary, prefix, @all, and @#channel rules", () => {
@@ -168,6 +172,136 @@ test("SwarmRuntime supports sharded tasks spawning and group kill", async () => 
 		const killed = rt.kill("audit", "coordinator");
 		assert.deepEqual(killed.sort(), ["audit-1", "audit-2"]);
 		assert.equal(rt.board.members["audit-1"].killed, true);
+	} finally {
+		rt.dispose();
+	}
+});
+
+test("resolveRoleSpec and verifierGuard enforce role specialization and custom .ferry/agents roles", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "ferry-swarm-roles-"));
+	mkdirSync(join(cwd, ".ferry", "agents"), { recursive: true });
+	writeFileSync(
+		join(cwd, ".ferry", "agents", "spec-auditor.md"),
+		"---\nname: spec-auditor\ndescription: Audits 3GPP specs\ntools: read, grep\nmodel: sonnet\n---\nCheck every clause carefully.\n",
+		"utf8",
+	);
+
+	const v = resolveRoleSpec("verifier", cwd);
+	assert.equal(v.role, "verifier");
+	assert.equal(v.readOnlyWriteGuard, true);
+	assert.ok(v.toolsOverride.includes("bash"));
+	assert.ok(!v.toolsOverride.includes("write"));
+	assert.ok(!v.toolsOverride.includes("edit"));
+
+	const exp = resolveRoleSpec("explorer", cwd);
+	assert.equal(exp.role, "explorer");
+	assert.equal(exp.agent, "explore");
+	assert.equal(exp.readOnlyWriteGuard, true);
+
+	const res = resolveRoleSpec("researcher", cwd);
+	assert.equal(res.role, "researcher");
+	assert.equal(res.agent, "research");
+
+	const custom = resolveRoleSpec("spec-auditor", cwd);
+	assert.equal(custom.role, "spec-auditor");
+	assert.equal(custom.defaultModel, "sonnet");
+	assert.deepEqual(custom.toolsOverride, ["read", "grep"]);
+	assert.match(custom.extraPrompt, /Check every clause/);
+
+	assert.throws(() => resolveRoleSpec("nonexistent-role", cwd), /Unknown swarm role/);
+
+	// Verify verifierGuard blocks file writers and allows read/bash
+	let handler = null;
+	verifierGuard("qa")({ on: (ev, fn) => { if (ev === "tool_call") handler = fn; } });
+	assert.equal(handler({ toolName: "read" }), undefined);
+	assert.equal(handler({ toolName: "bash" }), undefined);
+	const blocked = handler({ toolName: "edit" });
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason, /role "verifier"/);
+	assert.equal(handler({ toolName: "write" })?.block, true);
+	assert.equal(handler({ toolName: "office_edit" })?.block, true);
+});
+
+test("SwarmRuntime supports warm-context fork from coordinator and worker, quota detection, and inspectWorker", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "ferry-swarm-fork-"));
+	const seenPrompts = new Map();
+	const rt = new SwarmRuntime({ maxParallel: 4 }, {
+		cwd,
+		deps: {
+			getCoordinatorBranch: () => [
+				{ type: "message", message: { role: "user", content: "Fix auth token refresh race in src/auth.mjs" } },
+				{ type: "message", message: { role: "assistant", content: "Found race condition at line 42 of src/auth.mjs." } },
+			],
+			createWorkerRunner: async ({ name, runtime }) => ({
+				prompt: async (msg) => {
+					seenPrompts.set(name, msg);
+					await new Promise((r) => setTimeout(r, 15));
+					if (name === "quota-hit") {
+						throw new Error("HTTP 429 RESOURCE_EXHAUSTED: model quota exceeded");
+					}
+					runtime.post(name, `@coordinator [done] handled ${name}`);
+				},
+				dispose() {},
+			}),
+		},
+	});
+	try {
+		assert.equal(QUOTA_RE.test("429 Too Many Requests"), true);
+		assert.equal(QUOTA_RE.test("RESOURCE_EXHAUSTED"), true);
+		assert.equal(QUOTA_RE.test("SyntaxError: unexpected token"), false);
+
+		const snap = formatBranchSnapshot([
+			{ type: "message", message: { role: "user", content: "hello" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "world" }] } },
+		]);
+		assert.match(snap, /User: hello/);
+		assert.match(snap, /Assistant: world/);
+
+		// Fork from coordinator with verifier role (read-only role forces workspace=inherit even if share requested)
+		const added = await rt.addWorkers({
+			name: "qa",
+			role: "verifier",
+			fork: "coordinator",
+			workspace: "share",
+			brief: "Verify the auth fix.",
+		});
+		assert.equal(added[0].role, "verifier");
+		assert.equal(added[0].workspace, "inherit");
+		assert.equal(added[0].forked_from, "coordinator");
+
+		for (let i = 0; i < 40 && rt.board.members.qa.state !== "waiting"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		assert.match(seenPrompts.get("qa"), /<forked_context from="coordinator">/);
+		assert.match(seenPrompts.get("qa"), /line 42 of src\/auth\.mjs/);
+
+		// Write a transcript for qa and fork another worker from qa
+		mkdirSync(join(rt.board.dir, "workers"), { recursive: true });
+		writeFileSync(rt.board.members.qa.transcript, "# QA\nVerified race condition test passes.\n", "utf8");
+		await rt.addWorkers({ name: "doc", role: "author", fork: "qa", brief: "Update docs." });
+		for (let i = 0; i < 40 && rt.board.members.doc.state !== "waiting"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		assert.match(seenPrompts.get("doc"), /<forked_context from="qa">/);
+		assert.match(seenPrompts.get("doc"), /Verified race condition test passes/);
+
+		// inspectWorker returns transcript content & metadata
+		const inspected = rt.inspectWorker("qa", 20);
+		assert.match(inspected, /Worker "qa" \(role=verifier/);
+		assert.match(inspected, /Verified race condition test passes/);
+
+		// Unknown fork target throws clearly
+		await assert.rejects(() => rt.addWorkers({ name: "bad", fork: "ghost", brief: "Hi" }), /unknown member "ghost"/i);
+
+		// Quota error posts [quota] to @coordinator and records last_error
+		await rt.addWorkers({ name: "quota-hit", brief: "Run check." });
+		for (let i = 0; i < 40 && rt.board.members["quota-hit"].state !== "waiting"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		assert.ok(rt.board.posts.some((p) => p.agent === "quota-hit" && p.text.includes("@coordinator [quota]")));
+		assert.match(rt.board.members["quota-hit"].last_error, /RESOURCE_EXHAUSTED/);
+		assert.match(formatStatus(rt.board), /verifier/);
+		assert.match(formatStatus(rt.board), /err="/);
 	} finally {
 		rt.dispose();
 	}
