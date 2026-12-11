@@ -30,6 +30,9 @@ code map).
 
 | Removed | Version | Why |
 |---|---|---|
+| Paperclip team integration (`team.mjs`, `teamcli.mjs`, `ferry team`, `docs/TEAM.md`) | after 0.50.7 | replaced by native in-process `/swarm`, `/run-workflow`, `/boost`, and `/teamwork` without requiring Node 24.11 Paperclip |
+| server memory review / tidy / distill (`memreview.py`, `memreview.mjs`, `distill.mjs`, `/memory tidy`, `/memory distill`) | after 0.50.7 | owner: almost unused (1 call in 2 months) and distilled results were poor; manual `/memory` and `memory` tool are enough |
+| server-side prompt rule injection (`<server-rules>`, `SUMMARY_NOTES`, `rules/_global.md`, admin Prompts tab) | after 0.50.7 | owner: server should be a pure context relay without injecting prompt text; rules live on the client (`AGENTS.md`) |
 | Feishu bot (`feishu.py`, `/feishu/event`, admin page block) | after 0.44.2 | owner: Bark and the phone page are enough; the bot only added chatting with it |
 | backup ("fallback") model for a rate-limited or stalled provider, and the client switching to it (`fallback`, `fallback_for`, cross-API `reroute()` for a cooling model) | after 0.44.2 | owner: another model answering mid-conversation causes API differences; only same-named pooled models (share = true) take over |
 | Playwright MCP browser (`@playwright/mcp`) | 0.27 | replaced by agent-browser: a CLI the agent calls with bash plus a skill, no tool definitions, compact snapshots |
@@ -121,15 +124,8 @@ Branches: main for Ferry itself; DSH / Codex / Claude Code integrations on `inte
   server watchdog pushes the phone when a run goes quiet for 15 minutes (heartbeat.mjs, watchdog.py); approvals and
   questions can be answered on a phone page, and the per-session phone console steers the run or starts `/goal`
   (remote.mjs, console.mjs). Details in docs/MODULES.md.
-- Agent work: `/goal` with agreed completion criteria and an independent `review` subagent, `/grill` and built-in
-  `grill` skill for upfront alignment via `ask_user`, background jobs that can be watched, `/loop`, `/memory distill`,
-  `/sync` for account-scoped project skills (resources.mjs, resources.py), Word edits as tracked changes with inline
-  preview, and `office_read` `outline` / `section` / `pages` navigation. Subagents support `[routing] subagent` model
-  selection and a 24-step convergence nudge on `explore` / `research`. Pictures shrink to <=1280 px / ~120 KB base64 and
-  become placeholders after `imageSteps` (default 4) assistant replies; old tool outputs and inline tool images are
-  batch-omitted past `trimOldOutputs` (80k), keeping the latest 6 tool results. In full access, deleting asks only for a
-  whole drive, the home or system folders, Ferry's data folder, the temp folder itself or the project folder itself;
-  temporary files go to D:\ferry\temp.
+- Agent work: `/goal` with agreed completion criteria and an independent `review` subagent, `/run-workflow` (Python 3 async workflow scripts over localhost JSON-RPC with strict `finish` JSON Schema boundary + reusable `.ferry/workflows/*.py`), `/swarm` (durable `board.jsonl` + `members.json`, reactive `@mention`/`@#channel` worker wakeups, `git worktree` isolation, deterministic stall detection), `/boost` (depth-first hypothesis + independent Adversarial Falsifier loop + regression ratchet), `/teamwork` (scoping -> persisted `BRIEF.md` + `MILESTONES.json` + independent Audit Gates), `/grill` and built-in `grill` skill for upfront alignment via `ask_user`, background jobs that can be watched, `/loop`, `/sync` for account-scoped project skills (resources.mjs, resources.py), Word edits as tracked changes with inline preview, and `office_read` `outline` / `section` / `pages` navigation. Subagents support `[routing] subagent` model selection and a 24-step convergence nudge on `explore` / `research`. Pictures shrink to <=1280 px / ~120 KB base64 and become placeholders after `imageSteps` (default 4) assistant replies; old tool outputs and inline tool images are batch-omitted past `trimOldOutputs` (80k), keeping the latest 6 tool results. In full access, deleting asks only for a whole drive, the home or system folders, Ferry's data folder, the temp folder itself or the project folder itself; temporary files go to D:\ferry\temp.
+- Server pure context relay: server never inserts prompt text (`<server-rules>`, `SUMMARY_NOTES`) into conversations; it keeps protocol/parameter adaptation (`adapt_params`, `responses.py`), prompt-cache markers (`restore_cache_marks`/`add_cache_marks`), SSE keep-alive, stall retry, and rate-limit cooldowns.
 - Server upstream: it keeps the connection alive for Cloudflare (no 524) and, when the upstream accepts a request and
   then says nothing for 120 s (`stall_seconds` per provider), asks the same model once more, then answers 504. Opening
   SSE errors are classified with bounded retry rules; conversation upload chunks default to 128 KiB (capped at 512 KiB,

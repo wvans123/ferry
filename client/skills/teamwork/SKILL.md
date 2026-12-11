@@ -1,9 +1,8 @@
 ---
 name: teamwork
 description: >-
-  Run a long-horizon, milestone-governed campaign (`/teamwork`): scoping interview
-  -> persisted BRIEF.md & MILESTONES.json -> milestone execution (using direct
-  edits, /swarm, run_workflow, or /boost) -> independent Audit Gate per milestone.
+  Run a long-horizon, milestone-governed campaign (`/teamwork`) with upfront
+  scoping, persisted BRIEF.md and MILESTONES.json, and independent Audit Gates.
 ---
 
 # Teamwork: Long-Horizon Milestone Governance

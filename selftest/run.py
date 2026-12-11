@@ -2449,6 +2449,22 @@ def check_keepalive(root: Path, work: Path) -> None:
         s.close()
 
 
+def check_workflow_and_modes(root: Path, work: Path) -> None:
+    """F130: /run-workflow Python RPC bridge + finish schema end-to-end, and zero tool bloat for /swarm /boost /teamwork."""
+    s = Stack(root, work, "agent")
+    try:
+        code, out = s.ferry("-p", "WORKFLOWTEST")
+        ups = jsonl(s.upstream)
+        main_tools = {t["function"]["name"] for u in ups[:1] for t in (u.get("tools") or []) if isinstance(t, dict) and t.get("function")}
+        no_bloat = not ({"swarm", "post_message", "read_board", "swarm_wait", "boost_falsify", "teamwork_update"} & main_tools)
+        ok = code == 0 and "WF_DONE" in out and "RESULTS=alpha:True,beta:True" in out and no_bloat
+        check("F130 /run-workflow 与多代理零常驻开销", ok,
+              "Python 工作流脚本经本地 RPC 并行拉起隔离 agent 并通过 finish JSON Schema 校验返回；普通对话不含 swarm/boost/teamwork 工具定义"
+              if ok else f"code={code} no_bloat={no_bloat} out={out[-400:]!r}")
+    finally:
+        s.close()
+
+
 # Every step of the run: (function, folder under the log dir; "" for the part_* steps, which name their own). The F numbers a step checks are read from
 # its source, so `--only F7,F66` runs just the steps that contain those checks and nothing else.
 STEPS = [
@@ -2464,7 +2480,7 @@ STEPS = [
     (check_install_update, "install"), (check_search_502, "search502"), (check_upload_delete, "updel"),
     (check_upload_size, "upsize"), (check_side, "side"), (check_server_models_only, "srvmodels"),
     (check_watchdog, "watchdog"), (check_phone_remote, "remote"), (check_phone_console, "console"),
-    (check_watch_loop, "watchloop"), (check_keepalive, "keepalive"),
+    (check_watch_loop, "watchloop"), (check_keepalive, "keepalive"), (check_workflow_and_modes, "wfmodes"),
 ]
 
 

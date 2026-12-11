@@ -3,8 +3,7 @@ name: workflow
 description: >-
   Write and run deterministic Python workflow scripts with `run_workflow` using
   `agent`, `parallel`, `pipeline`, `phase`, `log`, and strict JSON Schema outputs.
-  Use for repetitive, staged, or high-fan-out multi-agent pipelines (e.g., batch
-  document/TDoc extraction -> cross-checking -> aggregation).
+  Use for repetitive, staged, or high-fan-out multi-agent pipelines.
 ---
 
 # Dynamic Workflows (`run_workflow`)

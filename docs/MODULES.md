@@ -29,7 +29,7 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 增量同步 | 只传新增的消息，每个请求 ≤ 1 MB，服务端拼回完整对话 | `client/lib/sync.mjs`、`server/ferry_server/store.py`、`app.py` | F1–F5、F14、F17、F26、F47 |
 | 模型接入 | 选模型、几家服务商分配和切换、限流和冷却、Claude 原生接口、Responses 接口、费用 | `server/ferry_server/pool.py`、`presets.py`、`responses.py`、`usage.py`、`config.py` | F12、F25、F40、F60 |
 | 上下文 | 服务端写摘要、请求封顶、按模型上下文长度 | `server/ferry_server/fit.py`、`prompt.py`；`client/lib/commands.mjs`（`/context`）、`compact.mjs`（压缩失败两次就停、压缩后的提示）、`config.mjs`（压缩线） | F5、F21、F43、F48、F81、F82 |
-| 提示词 | Ferry 自己的系统提示，服务端规则 | `client/lib/prompt.mjs`、`server/ferry_server/prompt.py` | F9、F10、F33、F63 |
+| 提示词 | Ferry 自己的系统提示（客户端 `AGENTS.md`）；服务端纯中转，不插入规则文本 | `client/lib/prompt.mjs`、`server/ferry_server/prompt.py`（仅参数适配与缓存标记） | F9、F33、F63 |
 | 权限 | 四种模式、agent 提议进出计划模式（`switch_mode`）、规则、危险命令、禁止目录 | `client/lib/permissions.mjs`、`guard.mjs` | F15、F32、F90 |
 | 网络 | 公司代理、证书、网关确认页；干活中途网关要确认时暂停等待（`gatewayWaitMinutes`），推一次手机 | `client/lib/config.mjs`、`gateway.mjs` | F16、F27、F37、F62、F111 |
 | 终端界面 | 斜杠命令、插话、标题、头部 | `client/lib/commands.mjs`、`steer.mjs`、`title.mjs`、`brand.mjs`、`trim.mjs` | F38、F53 |
@@ -41,8 +41,12 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 
 | 模块 | 做什么 | 代码 | 开关 | 自测 |
 |---|---|---|---|---|
-| 记忆 | 项目、个人记忆；全局记忆在服务端；新对话开始时从上一段对话提记忆候选、`/memory tidy` 整理、`/memory distill` 从很多段旧对话里找反复出现的事写成记忆、规则或技能，都要你确认 | `client/lib/memory.mjs`、`memreview.mjs`、`distill.mjs`、`server/ferry_server/globalmem.py`、`memreview.py` | `memory`、`memoryReview`；全局记忆在管理页 | F28、F56、F78、F88、F105–F110 |
-| 子 agent | `task`、`task_batch`；内置 explore、research（上网调研）、review（对照要求检查交付物）、general；支持服务端 `[routing] subagent` 指定子 agent 模型，explore / research 跑满 24 步自动提醒收敛总结；`task` 的 `resume` 追问做完的子 agent（保留最近 5 个）；每个子 agent 的过程记录在 `subagents/`，7 天后删；`task_batch` 里一个文件只让先改它的子 agent 改 | `client/lib/subagent.mjs` | `subagents`、`maxParallel`；管理页“子 agent 用”或 `agents/<名字>.md` 换模型 | F29、F49、F89、F91、F115 |
+| 记忆 | 项目、个人记忆；全局记忆在服务端（`memory` 工具与 `/memory` 手工记录） | `client/lib/memory.mjs`、`server/ferry_server/globalmem.py` | `memory`；全局记忆在管理页 | F28、F56、F78、F88、F105 |
+| 子 agent | `task`、`task_batch`；内置 explore、research（上网调研）、review（对照要求检查交付物）、general；支持服务端 `[routing] subagent` 指定子 agent 模型，explore / research 跑满 24 步自动提醒收敛总结；`task` 的 `resume` 追问做完的子 agent（保留最近 5 个）；导出共享的 `openAgentSession`、`runStructuredAgent`、`validateJsonSchema`、`createGitWorktree` 供工作流与多代理复用 | `client/lib/subagent.mjs` | `subagents`、`maxParallel`；管理页“子 agent 用”或 `agents/<名字>.md` 换模型 | F29、F49、F89、F91、F115 |
+| 工作流 | `/run-workflow` 与 `run_workflow` 工具：纯标准库 Python 3 异步脚本（顶层 `await`）经本机 JSON-RPC 桥调度隔离 agent，提供 `agent`、`parallel`、`pipeline`、`phase`、`log` 与严格 `finish` JSON Schema 校验；支持 `.ferry/workflows/*.py` 沉淀复用 | `client/lib/workflow.mjs`、`workflow_runner.py`、`client/skills/workflow/` | `subagents`、`maxParallel` | F130、`workflow.test.mjs` |
+| Swarm 协作 | `/swarm`：持久化 `board.jsonl` + `members.json` 共享留言板、持久化命名 worker、按 `@name`/`@prefix`/`@all`/`@#channel` 零成本按需唤醒、可选 `git worktree` 隔离、确定性死锁检测；非 `/swarm` 时工具隐藏零开销 | `client/lib/swarm.mjs`、`client/skills/swarm/` | `subagents`、`maxParallel` | F130、`swarm.test.mjs` |
+| 深度证伪 | `/boost`：面向单个疑难问题的「假设与基线检查 → 实现 ↔ 全新上下文独立证伪者（`thinking=high`）」对抗闭环 + 确定性回归棘轮；非 `/boost` 时工具隐藏零开销 | `client/lib/boost.mjs`、`client/skills/boost/` | `boostMaxRounds`、`subagents` | F130、`boost.test.mjs` |
+| 长周期里程碑 | `/teamwork`：前置访谈落盘 `.ferry/teamwork/<slug>/BRIEF.md` 与 `MILESTONES.json`、按依赖 DAG 分里程碑推进（可组合 direct/swarm/workflow/boost）、每阶段独立 Audit Gate 验收，支持重启后 `/teamwork resume` | `client/lib/teamwork.mjs`、`client/skills/teamwork/` | `subagents` | F130、`teamwork.test.mjs` |
 | 工具输出 | 待办（12 次工具调用没更新就提醒）、命令输出去噪、长输出存文件、旧输出和旧的长写入成批省略、连续单个小查看的提醒、`history_search`、`past_conversations` | `client/lib/tools.mjs` | `bigOutputBytes`、`trimOldOutputs`、`batchNudge` | F30、F31、F46、F48、F92、F96 |
 | /goal | 一直做到完成；先定完成标准，中途改的要求记下，按标准验收；报完成后由没看过过程的 `review` 子 agent 复核（最多两轮，起不来就照旧）；一轮出错后等 30 秒、2 分钟、5 分钟重试，三次不行就暂停并推手机 | `client/lib/goal.mjs`；复核通过 `subagent.mjs` 放在 `cfg.runSubagent` 里的入口 | `goalMaxTurns`、`goalBudget`、`goalReview` | F41、F95、F97、F129 |
 | 后台任务 | `job_start` 等；任务结束时 agent 马上拿到结果，停下了就自己接着干；`job_start` 带 `watch` 时脚本每打印一行 agent 就收到（Claude Code 的 Monitor）；`/tasks` 和 Running 一行显示子 agent 正在做的步骤，能看过程记录的最后一屏 | `client/lib/jobs.mjs` | `wakeOnJobEnd` | F42、F86、F125、单元测试 |
@@ -58,7 +62,6 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 分块上传和重试 | 默认每块 128 KiB（上限 512 KiB）；被网关 403/413 或大包连接重置挡下时重发并减半；`/resume` 恢复会话直接复用服务端已有前缀和工具定义；子 agent 不因一次失败而停 | `client/lib/upload.mjs`、`sync.mjs` | `chunkBytes` | F80 |
 | 隐藏模型名 | 右下角不显示模型名 | `client/lib/footer.mjs` | `showModel` | 单元测试 |
 | 图片 | 读图前缩小到 1280px / 约 120 KB base64，保留 4 步（`imageSteps`）后退化为占位说明；`image_create` 画图 | `client/lib/pictures.mjs`、`image.mjs`、`server/ferry_server/images.py` | `keepImages`、`imageSteps`；服务端选了画图模型才有 | F59 |
-| 团队 | Paperclip 看板上的成员 | `client/lib/team.mjs`、`teamcli.mjs` | 由 Paperclip 启动时才生效 | F54 |
 | 通知 | 响铃、Windows 通知、Bark 推手机 | `client/lib/phone.mjs`、`server/ferry_server/notify.py` | `notify`、`phoneNotify` | F52 |
 | 手机上答 | 确认框和 `ask_user` 的问题放进服务端的收件箱，Bark 通知带一个只管这一项的链接，手机页面上批准、拒绝或回答；谁先答算谁的 | `client/lib/remote.mjs`、`server/ferry_server/remote.py`；接入在 `guard.mjs`、`ask.mjs` | `phoneRemote`；服务端要有 Bark 和外网地址 | F113、F114 |
 | 手机控制台 | 开着终端的 ferry 在同一个收件箱里是一个会话：传小份状态（目标、待办、最近几步），长连接取手机的命令（插话、暂停或继续目标、空闲时派新活）；`/phone` 推链接，`/phone off` 作废；这个会话的通知都带控制台链接 | `client/lib/console.mjs`、`server/ferry_server/remote.py`；`goal.mjs` 的 `cfg.goalNow`，`phone.mjs`、`heartbeat.mjs`、`watchdog.py` 带会话编号 | `phoneRemote`、`remoteTasks` | F116–F119 |
@@ -68,4 +71,4 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 | 交互弹窗 | 所有确认框与选择框严格贴合终端高度（按钮底部常驻，长命令或文件清单在框内用 `←`/`→`、`PgUp`/`PgDn` 或滚轮翻页，支持 `1-9` 快选与鼠标点击） | `client/lib/dialog.mjs`；全局接管 `ctx.ui.select` | — | `dialog.test.mjs`、F38 |
 | 问题报告 | `/report` 经服务端发 GitHub issue | `client/lib/report.mjs`、`server/ferry_server/report.py` | 服务端设了令牌才发到 GitHub | 单元测试 |
 
-`report.py`、`search.py`、`side.py`、`memreview.py`、`remote.py`、`watchdog.py`、`resources.py`、`admin.py` 都已按 `mount()` 方式在 `app.py` 末尾接入；对话同步、模型转发和全局记忆的核心接口仍留在 `app.py` 里。
+`report.py`、`search.py`、`side.py`、`remote.py`、`watchdog.py`、`resources.py`、`admin.py` 都已按 `mount()` 方式在 `app.py` 末尾接入；对话同步、模型转发和全局记忆的核心接口仍留在 `app.py` 里。

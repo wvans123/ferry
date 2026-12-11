@@ -77,8 +77,8 @@
 | 分类 | 命令 |
 |---|---|
 | 对话 | `/new` 新对话 · `/resume` 回到以前的对话 · `/name <名字>` 给对话起名 · `/session` 这次对话的信息 · `/compact [保留什么]` 现在就压缩上下文 · `/rewind` 回到之前某条消息 · `/btw <问题>` 旁问一句，不打断、不进对话 |
-| 干活 | `/goal <目标>` 一直做到完成 · `/grill [要做的事]` 动工前先提问对齐项目结构、范围和关键取舍 · `/tasks` 待办、子 agent 和后台命令 · `/loop [间隔] <提示>` 每隔一段时间做一次（见[后台任务和子 agent](#后台任务和子-agent)） · `/phone [off]` 手机控制台链接（见[手机控制台](#手机控制台)） |
-| 知识 | `/memory` 看记住了什么 · `/memory <内容>` 记一条 · `/memory tidy` 整理记忆 · `/memory distill` 从旧对话里找反复出现的事 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
+| 干活 | `/goal <目标>` 一直做到完成 · `/boost <问题>` 深度对抗证伪闭环 · `/swarm <任务>` 多 agent 留言板并行协作 · `/run-workflow` 运行 Python 编排工作流 · `/teamwork <目标>` 长周期里程碑治理与独立审计 · `/grill [要做的事]` 动工前先提问对齐 · `/tasks` 待办、子 agent 和后台命令 · `/loop [间隔] <提示>` 定时重复 · `/phone [off]` 手机控制台链接 |
+| 知识 | `/memory` 看记住了什么 · `/memory <内容>` 记一条 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
 | 信息 | `/context [大小]` 上下文用了多少，带大小就改（如 `/context 400k`）· `/cost` 花了多少 token 和钱 · `/status` 连接、模型、用了哪些规则文件，并做一次快速检查 |
 | 设置 | `/config` 常用设置 · `/model` 选模型 · `/mcp` MCP 服务器 · `/quit` 退出 |
 | 问题 | `/report [哪里不对]` 让 agent 写一份问题报告，你看过同意后经服务端发到 GitHub（见[报告问题](#报告问题)） |
@@ -358,19 +358,14 @@ web_fetch 只把网页的 HTML 转成文字，读不到靠 JavaScript 生成的�
 
 夜里跑到一半停了，服务端也会推手机。agent 干活时，ferry 每 5 分钟告诉服务端一声还在跑，做完再说一声。服务端 15 分钟没听到，就推一条“Ferry 停了”，写着哪台电脑、哪个项目、几点以后没了消息。常见原因是公司网关要确认、电脑睡眠或断网、ferry 退出了。这条由服务端自己发，不经过工作电脑，网关挡住时也收得到。电脑又连上以后，再推一条“Ferry 又连上了”。每次停下各推一次。发给服务端的只有项目文件夹的名字，没有对话内容。`phoneNotify` 设成 `false` 就不发；多久算停在服务端改，见 [SERVER.md](SERVER.md#手机通知)。
 
-## Agent 团队
+## 多代理与工作流（/run-workflow、/swarm、/boost、/teamwork）
 
-想要"负责人派活，调研、分析、写 PPT 各管一摊，互相留言"，用 [Paperclip](https://github.com/paperclipai/paperclip) 当看板（组织架构、任务、评论、仪表盘，在工作电脑本机打开）。每个成员都跑 Ferry，模型调用照样走你的 Ferry 服务端。
+除了普通的 `task` / `task_batch` 子 agent，Ferry 内置了四套面向不同任务形态的编排能力，全部在客户端运行，未启用时自动隐藏对应工具，不占常规对话的 token：
 
-```powershell
-ferry team start                            # 窗口 1：启动看板（第一次会自动装好，需要 Node 24.11+）
-ferry team init                             # 窗口 2，在项目文件夹里：建一个负责人 + 调研 + 分析 + 撰写的团队
-ferry team goal "调研三种方案并写汇报 PPT"     # 给负责人一个目标，然后在看板上看进度
-```
-
-`ferry team start` 等看板起来后自动在浏览器里打开 http://127.0.0.1:3100 （不想自动打开：`--no-open`）。
-
-成员有 `team` 工具：派子任务，等它完成后被自动叫醒，留言，改状态。项目记忆全队共享，每个成员另有自己的角色记忆。详见 [TEAM.md](TEAM.md)。
+- `/run-workflow`（脚本化确定性流水线）：用纯标准库 Python 3 脚本（支持顶层 `await`）编写循环、并发（`parallel`）、串行（`pipeline`）和分阶段（`phase`）流程，通过本机 JSON-RPC 桥调度隔离 agent，强制每个 agent 通过 `finish` 工具返回严格符合 JSON Schema 的结果。常用流程可存到 `.ferry/workflows/<名字>.py` 或 `~/.ferry/workflows/`，用 `/run-workflow list` 查看、`/run-workflow <名字> --args '{...}'` 反复执行。
+- `/swarm`（多文件并行协作）：协调者拆出多个命名持久化 worker，共用落盘在 `~/.ferry/swarms/<id>/` 下的 `board.jsonl` 留言板和 `members.json` 花名册。空闲 worker 休眠零开销，只在被 `@name`、`@prefix`、`@all` 或 `@#channel` 提及时唤醒；并行改代码时可开 `workspace: "share"` 分配独立 `git worktree`；所有活 worker 都休眠且未结单时自动触发死锁提醒。可用 `/swarm status`、`/swarm board [N]`、`/swarm stop` 查看和控制。
+- `/boost`（单个硬骨头的深度证伪闭环）：把思考档位拉高到 `high`，先用 `boost_falsify(action="frame")` 锁定假设与基线检查，实现候选方案后交给全新上下文的独立证伪者攻击并重跑全部基线检查。只要任一基线检查失败或存在 critical/high 反例，回归棘轮自动判不通过并打回修复，直到证伪者攻不破或达到 `boostMaxRounds`（默认 4 轮）。
+- `/teamwork`（长周期里程碑治理）：先用 `ask_user` 访谈对齐范围，把总纲和里程碑 DAG 落盘到 `.ferry/teamwork/<slug>/BRIEF.md` 与 `MILESTONES.json`；逐个里程碑推进（每个阶段可自由选用 direct、swarm、workflow 或 boost），每个里程碑完成必须通过全新上下文的独立 Audit Gate 才解锁后续阶段。支持重启后用 `/teamwork resume [slug]` 续跑。
 
 ## 自己扩展
 
@@ -401,7 +396,7 @@ ferry team goal "调研三种方案并写汇报 PPT"     # 给负责人一个目
 | `tempDir` | 空 | 临时文件夹，放下载、临时脚本和它们读写的文件。空就是自动：Windows 上有 D 盘用 `D:\ferry\temp`，否则 `%USERPROFILE%\.ferry\temp`；别的系统是 `~/.ferry/temp`。要改就写完整路径。盘符根目录、用户主目录、`.ferry` 文件夹、包含当前项目的文件夹不能用，会改回默认并提示一次。 |
 | `thinking` | `medium` | Claude 和 GPT 想多久再回答：`low` / `medium` / `high` / `xhigh`。越高越适合难题，也越慢越贵 |
 | `memory` | `true` | 跨对话的记忆 |
-| `memoryReview` | `true` | 新开对话时，从上一段对话里挑记忆候选，你确认了才记；该跑 `/memory distill` 时提示一行 |
+| `boostMaxRounds` | `4` | `/boost` 最多跑几轮独立证伪循环 |
 | `web` | `client` | 联网工具（`web_fetch`、`web_search`）：`client` 在这台电脑上执行，`off` 关掉 |
 | `browser` | `true` | 让 agent 操作本机浏览器（Edge / Chrome），见[浏览器](#浏览器) |
 | `goalMaxTurns` / `goalBudget` | `100` / `0` | `/goal` 最多轮数和 token 预算（如 `2m`，0 表示不限） |
