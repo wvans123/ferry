@@ -127,6 +127,8 @@
 
 ## 最近一次结果
 
+2026-12-14，v0.51.0：服务端改为纯上下文中转（移除 `<server-rules>`、`SUMMARY_NOTES`、管理页 Prompts、服务端全局记忆 `globalmem.py` 和 `memreview`/`distill`，保留协议适配、缓存标记、保活、重试与限流冷却），移除 Paperclip 外部团队模块，本机记忆保持精简 `user` / `project` 两层 Markdown 文件；新增内置多代理与工作流模块 `/run-workflow`（Python 异步脚本 + 本机 RPC、`finish` JSON Schema 校验、`trajectory()`、`call_tool()`）、`/swarm`（持久化留言板、`author/verifier/explorer/researcher` 角色分工、`verifier` 硬拦截写工具、`fork` 上下文继承、`git worktree` 隔离、配额检测、`/swarm inspect`、死锁检测）、`/boost`（独立对抗证伪闭环 + 回归棘轮）、`/teamwork`（前置访谈落盘 `BRIEF.md`/`MILESTONES.json` + 独立 Audit Gate）；精炼客户端系统提示词（#92）。`main` 在 Linux 和 Windows 上全量单元测试与端到端自测（到 F130）全部通过。
+
 2026-12-08，v0.50.7：`FerrySelectDialog` / `FerryMultiSelectDialog` 长选项自动多行换行与悬挂缩进（动态分配标题与选项行预算、鼠标多行点击映射，不再被 `…` 截断），`ui.input` 接入基于 `pi-tui` `Editor` 的多行自动换行输入框 `FerryInputDialog`（#91）；修复 `resources.test.mjs` 在 Windows 下用 `URL.pathname` 校验内置技能路径导致 `0.50.4`–`0.50.6` 未能自动发版的问题（本次一并包含 0.50.4–0.50.6 全部 `/sync` 增量分片、三方合并、进度弹窗、服务端删除同步与多选能力）。本地 `affected.py` 及全量客户端单测通过，由 GitHub Actions 在 Linux 和 Windows 上跑全量测试并自动打包发布。
 
 2026-11-24，v0.48.0：内置 `grill` 技能与 `/grill` 命令并升级客户端系统提示词（前置提问对齐、专用工具优先、脚本复用、验收即停）；同步图片压缩收紧至 1280px / 约 120 KB base64 且经历 4 步回复后退化占位；默认上传分块收紧至 128 KiB、遇到 413 或大包连接重置自动减半，`/resume` 直接复用服务端已有会话前缀与工具定义并透传 `x-session-id`；服务端与管理页增加 `subagent` 模型路由并为只读搜索子 agent 增加 24 步收敛提醒；升级通用与标准文档的 `office_read` / `office_edit` 及 `office` 技能（PPTX 表格与图表提取、PPTX 原位保留样式编辑、Word 页眉页脚与改动预览、Excel 自适应列宽、大纲/章节/页范围/偏移精读）。本地服务端 171 项、客户端 263 项单元测试及 eval grader 全部通过；由 GitHub Actions 在 Linux 和 Windows 上跑全量测试并自动打包发布。
