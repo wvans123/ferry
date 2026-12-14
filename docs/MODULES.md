@@ -42,7 +42,7 @@ Ferry 按模块开发：每个功能是一个模块，加的时候只动这个�
 
 | 模块 | 做什么 | 代码 | 开关 | 自测 |
 |---|---|---|---|---|
-| 记忆 | 本机项目与个人记忆（`memory` 工具支持 `type` 分类、`tags` 标签与全文 `search`，以及 `/memory` 手工记录与 `/memory search` 检索） | `client/lib/memory.mjs` | `memory` | F28、F78、F88、F105、`memory.test.mjs` |
+| 记忆 | 本机项目与个人记忆（`memory` 工具的 `save/read/delete/list` 与 `/memory` 手工记录） | `client/lib/memory.mjs` | `memory` | F28、F78、F88、F105、`memory.test.mjs` |
 | 子 agent | `task`、`task_batch`；内置 explore、research（上网调研）、review（对照要求检查交付物）、general；支持服务端 `[routing] subagent` 指定子 agent 模型，explore / research 跑满 24 步自动提醒收敛总结；`task` 的 `resume` 追问做完的子 agent（保留最近 5 个）；导出 `validateJsonSchema`、`createGitWorktree`，并在 `cfg` 上挂 `openAgentSession`、`runStructuredAgent` 供工作流与多代理复用 | `client/lib/subagent.mjs` | `subagents`、`maxParallel`；管理页“子 agent 用”或 `agents/<名字>.md` 换模型 | F29、F49、F89、F91、F115 |
 | 工作流 | `/run-workflow` 与 `run_workflow` 工具：纯标准库 Python 3 异步脚本（顶层 `await`）经本机 JSON-RPC 桥调度隔离 agent，提供 `agent`、`parallel`、`pipeline`、`trajectory`、`call_tool`（受权限策略检查的只读本地工具）、`phase`、`log` 与严格 `finish` JSON Schema 校验；支持 `.ferry/workflows/*.py` 沉淀复用 | `client/lib/workflow.mjs`、`workflow_runner.py`、`client/skills/workflow/` | `subagents`、`maxParallel` | F130、`workflow.test.mjs` |
 | Swarm 协作 | `/swarm`：持久化 `board.jsonl` + `members.json` 共享留言板、角色化命名 worker（`author`/`verifier`/`explorer`/`researcher` 及自定义 `.ferry/agents/*.md`，`verifier` 硬拦截写工具）、`fork` 热上下文继承、按 `@name`/`@prefix`/`@all`/`@#channel` 零成本按需唤醒、可选 `git worktree` 隔离、配额错误识别与 `/swarm inspect`、确定性死锁检测；非 `/swarm` 时工具隐藏零开销 | `client/lib/swarm.mjs`、`client/skills/swarm/` | `subagents`、`maxParallel` | F130、`swarm.test.mjs` |

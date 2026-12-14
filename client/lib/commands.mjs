@@ -36,7 +36,7 @@ Work           /goal <objective>  keep working until it is done (/goal pause | r
                /grill [what]  align on structure and choices   /tasks  background commands and subagents
                /loop [5m] <what>  do this every so often while the window is open (/loop stop [n])
                /phone  push this session's console to the phone: watch, steer, pause the goal, new tasks (/phone off)
-Knowledge      /memory  show local memories; /memory search <q> searches all; /memory [user] <text> saves a note
+Knowledge      /memory  what Ferry remembers; /memory <text> saves a note (/memory user <text> for all projects)
                /skills  what the agent knows   /sync  upload or install skills (/sync upload | install | web)
 Information    /context [size]  how full the context is; with a size (400k, 1m, auto) change it
                /cost  tokens and money       /status  server, model, settings, and a quick check

@@ -4,9 +4,8 @@
 //   <FERRY_HOME>/memory/projects/<name>-<hash>/  one folder per project folder (decisions, conventions, where things are)
 //
 // Each folder has MEMORY.md, an index with one line per memory (newest first), and one Markdown file per memory,
-// which starts with a small header (`updated: 2026-11-06`, optional `type` and `tags`).
-// Only the two indexes go into the system prompt; the model reads a memory when its line looks relevant,
-// or uses `action: "search"` to search across tags and full bodies (even past the 200-line index limit).
+// which starts with a small header (`updated: 2026-11-06`).
+// Only the two indexes go into the system prompt; the model reads a memory when its line looks relevant.
 // The model writes memories with the `memory` tool, which can touch nothing outside these folders.
 import { unwrap } from "./text.mjs";
 import { createHash } from "node:crypto";
@@ -17,7 +16,6 @@ import { Type } from "typebox";
 import { FERRY_HOME } from "./config.mjs";
 
 export const MEMORY_ROOT = join(FERRY_HOME, "memory");
-export const MEMORY_TYPES = ["user", "feedback", "project", "reference"];
 const INDEX = "MEMORY.md";
 const INDEX_MAX_LINES = 200; // like Claude Code: only the start of a long index is loaded
 const INDEX_MAX_BYTES = 16 * 1024;
@@ -65,10 +63,8 @@ export function indexFullNote(dir) {
 		"point and delete stale ones.)";
 }
 
-function writeIndexLine(dir, name, description, type = "") {
-	const cleanType = MEMORY_TYPES.includes(String(type || "").toLowerCase()) ? String(type).toLowerCase() : "";
-	const tag = cleanType ? ` [${cleanType}]` : "";
-	const line = `- [${name}](${name}.md)${tag}: ${description.replace(/\s+/g, " ").trim()}`;
+function writeIndexLine(dir, name, description) {
+	const line = `- [${name}](${name}.md): ${description.replace(/\s+/g, " ").trim()}`;
 	const lines = readIndex(dir).split(/\r?\n/).filter((l) => l.trim() && !l.startsWith(`- [${name}](`));
 	writeFileSync(join(dir, INDEX), `${[line, ...lines].join("\n")}\n`, "utf8");
 }
@@ -77,7 +73,7 @@ function writeIndexLine(dir, name, description, type = "") {
 export function indexDescriptions(dir) {
 	const out = {};
 	for (const l of readIndex(dir).split(/\r?\n/)) {
-		const m = /^- \[([^\]]+)\]\([^)]*\)(?:\s+\[[^\]]+\])?:\s*(.*)$/.exec(l.trim());
+		const m = /^- \[([^\]]+)\]\([^)]*\):\s*(.*)$/.exec(l.trim());
 		if (m) out[m[1]] = m[2];
 	}
 	return out;
@@ -129,90 +125,6 @@ export function listMemories(scope, cwd) {
 	return names.map((n) => ({ scope, ...readMemory(dir, n), description: desc[n] ?? "" }));
 }
 
-function normalizeTags(tags) {
-	const raw = Array.isArray(tags) ? tags : String(tags ?? "").split(/[,，]+/);
-	const clean = [...new Set(raw.map((t) => String(t ?? "").trim().toLowerCase()).filter(Boolean))];
-	return clean.join(", ");
-}
-
-/** Search local memories across names, descriptions, types, tags, and full bodies (even past the 200-line index cap). */
-export function searchMemories(query, cwd, { scope, type, limit = 15 } = {}) {
-	const scopes = scope === "user" || scope === "project" ? [scope] : ["user", "project"];
-	const wantType = type && MEMORY_TYPES.includes(String(type).toLowerCase()) ? String(type).toLowerCase() : "";
-	const terms = String(query ?? "")
-		.trim()
-		.toLowerCase()
-		.split(/[\s,，;；/]+/)
-		.filter(Boolean);
-	const results = [];
-	for (const sc of scopes) {
-		for (const m of listMemories(sc, cwd)) {
-			const mType = String(m.meta?.type ?? "").toLowerCase();
-			if (wantType && mType !== wantType) continue;
-			const nameL = m.name.toLowerCase();
-			const descL = (m.description || "").toLowerCase();
-			const tagsL = String(m.meta?.tags ?? "").toLowerCase();
-			const bodyL = (m.body || "").toLowerCase();
-			if (!terms.length) {
-				results.push({
-					scope: sc,
-					name: m.name,
-					type: mType,
-					tags: m.meta?.tags || "",
-					updated: m.updated,
-					description: m.description,
-					score: 1,
-					excerpts: m.body.split(/\r?\n/).filter((l) => l.trim()).slice(0, 1).map((l) => l.slice(0, 160)),
-				});
-				continue;
-			}
-			let score = 0;
-			let matchedTerms = 0;
-			for (const t of terms) {
-				let hit = false;
-				if (nameL.includes(t)) { score += 5; hit = true; }
-				if (tagsL.includes(t) || mType === t) { score += 4; hit = true; }
-				if (descL.includes(t)) { score += 3; hit = true; }
-				if (bodyL.includes(t)) { score += 2; hit = true; }
-				if (hit) matchedTerms++;
-			}
-			if (!score) continue;
-			if (matchedTerms === terms.length) score += 3;
-			const excerpts = m.body
-				.split(/\r?\n/)
-				.filter((l) => {
-					const ll = l.toLowerCase();
-					return l.trim() && terms.some((t) => ll.includes(t));
-				})
-				.slice(0, 2)
-				.map((l) => l.trim().slice(0, 160));
-			results.push({
-				scope: sc,
-				name: m.name,
-				type: mType,
-				tags: m.meta?.tags || "",
-				updated: m.updated,
-				description: m.description,
-				score,
-				excerpts,
-			});
-		}
-	}
-	results.sort((a, b) => b.score - a.score || b.updated.localeCompare(a.updated));
-	return results.slice(0, Math.max(1, Math.min(Number(limit) || 15, 50)));
-}
-
-export function formatSearchResults(hits, query) {
-	if (!hits.length) return `No memories matched "${query}".`;
-	return hits.map((h) => {
-		const meta = [h.scope, h.type, h.updated].filter(Boolean).join(", ");
-		const tags = h.tags ? `  tags: ${h.tags}` : "";
-		const head = `- [${h.name}](${h.name}.md) (${meta})${tags}${h.description ? `: ${h.description}` : ""}`;
-		const snip = h.excerpts.length ? `\n    ${h.excerpts.join("\n    ")}` : "";
-		return `${head}${snip}`;
-	}).join("\n");
-}
-
 function dropIndexLine(dir, name) {
 	const lines = readIndex(dir).split(/\r?\n/).filter((l) => l.trim() && !l.startsWith(`- [${name}](`));
 	writeFileSync(join(dir, INDEX), lines.length ? `${lines.join("\n")}\n` : "", "utf8");
@@ -221,17 +133,10 @@ function dropIndexLine(dir, name) {
 const GUIDE = unwrap(`You have a memory that lasts across conversations. It is stored on the user's computer as Markdown files.
 There are two scopes:
 - user: about the user, in every project: their role, preferences, how they want you to work, corrections they gave you.
-- project: about this project folder: decisions and their reasons, conventions, where things live, known pitfalls.
-
-Classify memories with \`type\` when saving:
-- user: role, expertise, preferences, communication habits;
-- feedback: corrections and confirmed approaches ("don't do X", "always Y");
-- project: ongoing work, architectural decisions, non-obvious build/test pitfalls;
-- reference: pointers to external systems, dashboards, specs, or repos.
+- project: about this project folder: decisions and their reasons, conventions, where things live, known pitfalls, pointers to key external docs or systems.
 
 Only the index of each scope is shown below, newest first. When an index line looks relevant to the task, read that
-memory with the memory tool (action "read") before relying on it; it tells you how old the memory is. Use action
-"search" to find memories by keyword, tag, or body text (including older entries beyond the 200-line index limit).
+memory with the memory tool (action "read") before relying on it; it tells you how old the memory is.
 
 Save a memory (action "save") when:
 - the user asks you to remember something, corrects how you work ("don't do X", "always Y"), or confirms a
@@ -268,20 +173,13 @@ ${project || "(empty)"}${indexFullNote(scopeDir("project", cwd))}`;
 }
 
 const Params = Type.Object({
-	action: StringEnum(["save", "read", "delete", "list", "search"], {
-		description: "save: create/update a memory (existing name needs replace: true); read: show one memory; delete; list: both indexes; search: search names, descriptions, tags, and full bodies across scopes",
+	action: StringEnum(["save", "read", "delete", "list"], {
+		description: "save: create a memory (an existing name needs replace: true); read: show one memory (or the index without name); delete; list: both indexes",
 	}),
 	scope: Type.Optional(StringEnum(["user", "project"], {
-		description: "user: every project on this computer; project: this folder only. Default project (for search, omit to search both scopes).",
+		description: "user: every project on this computer; project: this folder only. Default project.",
 	})),
 	name: Type.Optional(Type.String({ description: "Short file name, e.g. test-database or prefers-chinese-replies" })),
-	type: Type.Optional(StringEnum(MEMORY_TYPES, {
-		description: "save/search: category (user, feedback, project, reference)",
-	})),
-	tags: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], {
-		description: "save: comma-separated or list of keywords to improve search recall",
-	})),
-	query: Type.Optional(Type.String({ description: "search: keywords to match against names, descriptions, tags, and bodies" })),
 	description: Type.Optional(Type.String({ description: "save: one line for the index, saying when this memory is useful" })),
 	content: Type.Optional(Type.String({ description: "save: the memory itself, in Markdown. Keep it short. For a rule: the rule, then a Why: line and a How to apply: line." })),
 	replace: Type.Optional(Type.Boolean({ description: "save: true to overwrite an existing memory of this name (merge the old content into the new first)" })),
@@ -296,30 +194,16 @@ function runMemory(params, cwd) {
 	const scope = params.scope === "user" ? "user" : "project";
 	const dir = scopeDir(scope, cwd);
 	const name = slug(params.name);
-	const text = (t, extra = {}) => ({ content: [{ type: "text", text: t }], details: { action: params.action, scope, name, ...extra } });
+	const text = (t) => ({ content: [{ type: "text", text: t }], details: { action: params.action, scope, name } });
 
 	if (params.action === "list") {
 		return text(`User memory:\n${loadIndex(scopeDir("user", cwd)) || "(empty)"}\n\nProject memory:\n${loadIndex(scopeDir("project", cwd)) || "(empty)"}`);
-	}
-	if (params.action === "search") {
-		const query = String(params.query ?? params.name ?? "").trim();
-		const hits = searchMemories(query, cwd, {
-			scope: params.scope === "user" || params.scope === "project" ? params.scope : undefined,
-			type: params.type,
-		});
-		return text(formatSearchResults(hits, query || params.type || "*"), { count: hits.length });
 	}
 	if (params.action === "read") {
 		if (!name) return text(loadIndex(dir) || `(no ${scope} memories yet)`);
 		const m = readMemory(dir, name);
 		if (!m) throw new Error(`No ${scope} memory named "${name}". Index:\n${loadIndex(dir) || "(empty)"}`);
-		const metaParts = [
-			`updated ${m.updated}, ${ageOf(m.updated)}`,
-			m.meta?.type ? `type: ${m.meta.type}` : "",
-			m.meta?.tags ? `tags: ${m.meta.tags}` : "",
-			m.pinned ? "pinned" : "",
-		].filter(Boolean);
-		return text(`(${metaParts.join("; ")})\n\n${m.body}`);
+		return text(`(updated ${m.updated}, ${ageOf(m.updated)}${m.pinned ? "; pinned" : ""})\n\n${m.body}`);
 	}
 	if (!name) throw new Error("name is required");
 	if (params.action === "delete") {
@@ -339,15 +223,8 @@ function runMemory(params, cwd) {
 		}
 		mkdirSync(dir, { recursive: true });
 		if (scope === "project") writeFileSync(join(dir, ".folder"), cwd, "utf8"); // which folder this is, for people
-		const type = params.type && MEMORY_TYPES.includes(String(params.type).toLowerCase())
-			? String(params.type).toLowerCase()
-			: (old?.meta?.type || "");
-		const tags = params.tags !== undefined ? normalizeTags(params.tags) : (old?.meta?.tags || "");
-		const nextMeta = { ...old?.meta, updated: today() };
-		if (type) nextMeta.type = type;
-		if (tags) nextMeta.tags = tags;
-		writeFileSync(join(dir, `${name}.md`), formatMemory(nextMeta, content), "utf8");
-		writeIndexLine(dir, name, description, type);
+		writeFileSync(join(dir, `${name}.md`), formatMemory({ ...old?.meta, updated: today() }, content), "utf8");
+		writeIndexLine(dir, name, description);
 		return text(`Saved ${scope} memory "${name}".`);
 	}
 	throw new Error(`unknown action ${params.action}`);
@@ -365,8 +242,8 @@ export function describeMemory(cwd) {
 		`Project memory (${count(p)}): ${p}`,
 		loadIndex(p) || "  (empty)",
 		"",
-		"They are plain Markdown files: edit or delete them in any editor. Use /memory search <query> to search,",
-		"/memory [user] <text> to save a note, or turn memory off with: ferry config set memory false",
+		"They are plain Markdown files: edit or delete them in any editor. Ask the agent to remember or forget something,",
+		"or turn memory off with: ferry config set memory false",
 	].join("\n");
 }
 
@@ -378,10 +255,10 @@ export function createMemory(cfg) {
 		pi.registerTool({
 			name: "memory",
 			label: "Memory",
-			description: "Read, search, and write your local memory that lasts across conversations (user scope and project scope). " +
+			description: "Read and write your local memory that lasts across conversations (user scope and project scope). " +
 				"Saving under a name that exists does not overwrite it: you get the old content back, then save again with replace: true. " +
-				"Only the indexes are in your instructions. Before a step that an index line is about, read that memory first and follow it; use action 'search' to look up older or tagged notes.",
-			promptSnippet: "Save, read, search and delete local memories that last across conversations",
+				"Only the indexes are in your instructions. Before a step that an index line is about, read that memory first and follow it; this matters most for lines that forbid or warn about something.",
+			promptSnippet: "Save, read and delete local memories that last across conversations",
 			parameters: Params,
 			annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 			async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -392,16 +269,11 @@ export function createMemory(cfg) {
 			event.systemPromptOptions.sections.ferry_memory = memorySection(ctx?.cwd ?? process.cwd());
 		});
 		pi.registerCommand("memory", {
-			description: "Show local memories; /memory search <query> searches all memories; /memory [user] <text> saves a note",
+			description: "Show what Ferry remembers; /memory <text> saves a note (for this project; /memory user <text>: all projects here)",
 			handler: async (args, ctx) => {
 				const cwd = ctx.cwd ?? process.cwd();
 				let text = String(args ?? "").trim();
 				if (!text) return tell(ctx, describeMemory(cwd), "info");
-				if (/^search\s+/i.test(text)) {
-					const q = text.replace(/^search\s+/i, "").trim();
-					const hits = searchMemories(q, cwd);
-					return tell(ctx, formatSearchResults(hits, q), "info");
-				}
 				let scope = "project";
 				if (/^user\s+/i.test(text)) {
 					scope = "user";

@@ -78,7 +78,7 @@
 |---|---|
 | 对话 | `/new` 新对话 · `/resume` 回到以前的对话 · `/name <名字>` 给对话起名 · `/session` 这次对话的信息 · `/compact [保留什么]` 现在就压缩上下文 · `/rewind` 回到之前某条消息 · `/btw <问题>` 旁问一句，不打断、不进对话 |
 | 干活 | `/goal <目标>` 一直做到完成 · `/boost <问题>` 深度对抗证伪闭环 · `/swarm <任务>` 多 agent 留言板并行协作 · `/run-workflow` 运行 Python 编排工作流 · `/teamwork <目标>` 长周期里程碑治理与独立审计 · `/grill [要做的事]` 动工前先提问对齐 · `/tasks` 待办、子 agent 和后台命令 · `/loop [间隔] <提示>` 定时重复 · `/phone [off]` 手机控制台链接 |
-| 知识 | `/memory` 看记住了什么 · `/memory search <关键词>` 全文检索记忆 · `/memory [user] <内容>` 记一条 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
+| 知识 | `/memory` 看记住了什么 · `/memory [user] <内容>` 记一条 · `/skills` 查看或安装技能 · `/sync` 整包上传或安装 skill（默认全局 `~/.ferry/skills`，可选当前项目，见 [CUSTOMIZE.md](CUSTOMIZE.md#在-client-和-server-之间同步-skill)） |
 | 信息 | `/context [大小]` 上下文用了多少，带大小就改（如 `/context 400k`）· `/cost` 花了多少 token 和钱 · `/status` 连接、模型、用了哪些规则文件，并做一次快速检查 |
 | 设置 | `/config` 常用设置 · `/model` 选模型 · `/mcp` MCP 服务器 · `/quit` 退出 |
 | 问题 | `/report [哪里不对]` 让 agent 写一份问题报告，你看过同意后经服务端发到 GitHub（见[报告问题](#报告问题)） |
@@ -86,7 +86,7 @@
 几个要多说一句的：
 
 - `/rewind` 选你之前发的一条消息，回到它发出之前。可以只退对话、只退文件，或者两样一起退，那条消息会放回输入框，改一改再发。退回去的那段对话仍留在记录里。文件只管 agent 用 edit/write 改过的，命令造成的改动请用 git 恢复。
-- `/memory` 默认存在这个项目；`/memory user 内容` 存到这台电脑的所有项目；`/memory search 关键词` 跨项目和个人记忆全文检索（见[记忆](#记忆)）。平时直接说"记住……"也行。
+- `/memory` 默认存在这个项目；`/memory user 内容` 存到这台电脑的所有项目（见[记忆](#记忆)）。平时直接说"记住……"也行。
 - 底栏的 `23%/500k (auto)` 意思是上下文用了 23%，上限 500k，到 `compactAt` 或 `compactLimit` 时自动写摘要。右边的 `auto` 是模型名，表示由服务端选模型。
 - `/context 400k` 改当前模型的上下文长度，马上生效并记住；`/context auto` 回到服务端的设置。不能超过模型本身支持的长度。上下文越大，压缩前能留的历史越多，每次请求也越贵。
 
@@ -240,7 +240,7 @@ Shift+Tab 在四种模式之间切换，底栏显示当前模式：
 | 项目（project） | 工作电脑 `%USERPROFILE%\.ferry\memory\projects\<项目>` | 这个项目的决定、约定和踩坑记录 |
 | 个人（user） | 工作电脑 `%USERPROFILE%\.ferry\memory\user` | 这台电脑上所有项目都用得上的偏好和纠正 |
 
-每条记忆都是可以直接编辑的 Markdown 文件，开头带元数据（`updated`、可选 `type` 和 `tags`）。`type` 支持四类：`user`（个人画像与偏好）、`feedback`（纠正与确认过的做法）、`project`（项目决定与坑）、`reference`（外部资料或文档指针）。系统提示里只放目录，正文按需读；超过 200 行目录上限的旧记忆也可以通过 `memory` 工具的 `action: "search"` 或命令 `/memory search <关键词>` 按名称、标签和正文全文检索出来。
+每条记忆都是可以直接编辑的 Markdown 文件，开头记着最后更新日期（`updated: 2026-11-06`）。系统提示里只放目录，正文按需读。
 
 agent 用已有的名字再存一条不同的内容时，旧记忆不会被盖掉：它会先拿到旧内容，合并后再确认覆盖，或者换个名字存。你纠正 agent 的做法或认可一个非显而易见的做法时，它会写明规则、原因（Why）和适用条件（How to apply）。代码、git 记录和 `AGENTS.md` 里已经有的不重复记。行为规则建议直接放进 `%USERPROFILE%\.ferry\AGENTS.md`（个人全局）或项目根目录的 `AGENTS.md`。
 
