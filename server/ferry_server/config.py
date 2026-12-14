@@ -89,7 +89,6 @@ class Config:
     bark_url: str = ""           # Bark push address (https://api.day.app/<key>): notifications to an iPhone
     stall_minutes: int = 15      # a run on a work computer silent this long: tell the phone (watchdog.py); 0 = off
     github_repo: str = "wvans123/ferry"  # where /report opens issues (the token is in <home>/github-token)
-    shared_memory: bool = False  # global memory on the server, shared by all of a user's computers
     search_engine: str = ""      # "" every search source at once, "bing" none (the work PC reads Bing), "model:<id>" adds its search
     # where conversations live on the server: "disk" (SQLite file, kept session_ttl_days), "memory" (RAM only,
     # gone on restart) or "none" (forgotten after every model call; the client uploads the full context each turn)
@@ -135,7 +134,6 @@ def load(path: str | os.PathLike) -> Config:
         bark_url=os.environ.get("FERRY_BARK_URL") or s.get("bark_url", ""),
         stall_minutes=int(s.get("stall_minutes", 15)),
         github_repo=os.environ.get("FERRY_GITHUB_REPO") or s.get("github_repo", "wvans123/ferry"),
-        shared_memory=bool(s.get("shared_memory", False)),
         search_engine=s.get("search_engine", ""),
         public_url=(os.environ.get("FERRY_PUBLIC_URL") or s.get("public_url", "")).rstrip("/"),
     )
@@ -502,10 +500,7 @@ def load_default() -> Config:
     Everything lives in ~/.ferry-server (override with FERRY_SERVER_HOME, e.g. D:\\ferry\\server).
     """
     home = server_home()
-    (home / "rules").mkdir(parents=True, exist_ok=True)
-    rules = home / "rules" / "_global.md"
-    if not rules.exists():
-        rules.write_text(DEFAULT_RULES, encoding="utf-8")
+    home.mkdir(parents=True, exist_ok=True)
     secret = os.environ.get("FERRY_SECRET") or _persistent_secret(home / "secret")
     token = os.environ.get("FERRY_TOKEN") or _persistent_secret(home / "token")
     settings_file = home / "server.toml"
@@ -523,7 +518,7 @@ def load_default() -> Config:
         host="127.0.0.1",
         port=int(os.environ.get("FERRY_PORT", 8787)),
         data_dir=home / "data",
-        rules_dir=home / "rules",
+        rules_dir=None,
         secret=secret,
         users={token: "local"},
         max_upstream_bytes=int(env("FERRY_MAX_UPSTREAM_BYTES") or saved.get("max_upstream_bytes", 0)),
@@ -531,7 +526,6 @@ def load_default() -> Config:
         bark_url=env("FERRY_BARK_URL") or saved.get("bark_url", ""),
         stall_minutes=int(saved.get("stall_minutes", 15)),
         github_repo=env("FERRY_GITHUB_REPO") or saved.get("github_repo", "wvans123/ferry"),
-        shared_memory=bool(saved.get("shared_memory", False)),
         search_engine=saved.get("search_engine", ""),
         home=home,
         # on this computer the conversation is already in the client's own session files: keep no second copy
@@ -562,5 +556,4 @@ def save_settings(cfg: Config) -> None:
         f"bark_url = {json.dumps(cfg.bark_url)}\n"
         f"stall_minutes = {int(cfg.stall_minutes)}\n"
         f"github_repo = {json.dumps(cfg.github_repo)}\n"
-        f"shared_memory = {'true' if cfg.shared_memory else 'false'}\n"
         f"search_engine = {json.dumps(cfg.search_engine)}\n", encoding="utf-8")

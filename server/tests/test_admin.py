@@ -118,11 +118,8 @@ def test_providers_keys_prompts_report_words(tmp_path, monkeypatch):
                 "providers": [{"id": "deepseek", "preset": "deepseek", "models": [{"model": "deepseek-flash"}]}],
                 "routing": {}})
             assert r.status_code == 200 and cfg.models["deepseek-flash"].api_key == "sk-test-0123456789abcd"
-            # prompts: global, summary and per project
-            assert (await c.put("/admin/api/prompts/_global", headers=H, json={"text": "- 用中文回复"})).status_code == 200
-            assert (await c.put("/admin/api/prompts/my-app", headers=H, json={"text": "- 这是 Vue 项目"})).status_code == 200
-            pr = (await c.get("/admin/api/prompts")).json()
-            assert pr["global"].startswith("- 用中文") and any(p["name"] == "my-app" for p in pr["projects"])
+            # server prompt rules panel was removed (pure context relay)
+            assert (await c.get("/admin/api/prompts")).status_code == 404
             # words always hidden in problem reports
             assert (await c.put("/admin/api/reports/words", json={"text": "x"})).status_code == 403
             r = (await c.put("/admin/api/reports/words", headers=H, json={"text": "Project Titan\n\n  host-01 \n"})).json()

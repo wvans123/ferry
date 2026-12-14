@@ -97,7 +97,8 @@ class Stack:
                  start_server: bool = True, extra_toml: str = "", session_store: str = "",
                  server_env: dict | None = None):
         self.root, self.work, self.procs = root, work, []
-        self.base = f"http://{server_host}:8787"
+        self.port = int(os.environ.get("FERRY_SELFTEST_PORT", "8787"))
+        self.base = f"http://{server_host}:{self.port}"
         self.upstream = root / "upstream.jsonl"
         self.data = root / "server-data"
         srv = root / "server"
@@ -106,7 +107,9 @@ class Stack:
         (srv / "rules" / "work.md").write_text("- Project rule v1: answer briefly.\n", encoding="utf-8")
         self.rules = srv / "rules"
         cfg = (ROOT / "server" / "ferry-server.example.toml").read_text(encoding="utf-8")
-        cfg = cfg.replace('host = "127.0.0.1"', f'host = "{server_host}"').replace('data_dir = "data"', f'data_dir = "{self.data.as_posix()}"')
+        cfg = (cfg.replace('host = "127.0.0.1"', f'host = "{server_host}"')
+               .replace("port = 8787", f"port = {self.port}")
+               .replace('data_dir = "data"', f'data_dir = "{self.data.as_posix()}"'))
         cfg = cfg.replace("max_body_bytes = 1000000", f"max_body_bytes = 1000000\nmax_upstream_bytes = {max_upstream}"
                           + (f'\nsession_store = "{session_store}"' if session_store else ""))
         cfg = cfg.replace("https://api.deepseek.com/v1", "http://127.0.0.1:9100/v1")
@@ -346,195 +349,6 @@ def check_memory_review(root: Path, work: Path) -> None:
         check("F105 记忆目录满了也看得到新记忆", ok, "目录已有 210 行时再存一条：新的一行放在最前面，下一次对话的系统提示里看得到它；"
               "目录超过八成时提示里让模型合并记忆；记忆文件开头记着更新日期" if ok
               else f"c={c1},{c2},{c3} o3={o3[-200:]!r} full={'nearly full' in sys3} saved={saved[:80]!r}")
-        if WINDOWS:
-            print("  SKIP  F106 记忆候选、F107 /memory tidy（Windows 上没有伪终端，Linux 上检查）")
-            return
-        import pty
-        import select
-
-        s.ferry("-p", "MEMSEED: always use pnpm here, never npm")
-        s.ferry("-c", "-p", "MEMSEED: now run the build")
-        s.ferry("-c", "-p", "MEMSEED: thanks")
-        lines = index.read_text(encoding="utf-8")
-        (folder / "tidy-a.md").write_text("Reports are Word files.\n", encoding="utf-8")
-        (folder / "tidy-b.md").write_text("Reports keep tracked changes on.\n", encoding="utf-8")
-        (folder / "tidy-pinned.md").write_text("---\npinned: true\n---\nThe owner signs every report.\n", encoding="utf-8")
-        index.write_text("- [tidy-a](tidy-a.md): report files\n- [tidy-b](tidy-b.md): tracked changes\n"
-                         f"- [tidy-pinned](tidy-pinned.md): who signs\n{lines}", encoding="utf-8")
-        seen = b""
-        env = {**s.env, "FERRY_SERVER": s.base, "FERRY_TOKEN": TOKEN, "TERM": "xterm-256color", "COLUMNS": "140", "LINES": "40",
-               "FERRY_AUTO_APPROVE": "1"}
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(work)
-            os.execvpe(NODE, [NODE, str(ROOT / "client" / "bin" / "ferry.mjs")], env)
-        plain = lambda b: re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-B]|[\r]", "",  # noqa: E731
-                                 b.decode("utf-8", "replace"))
-
-        def wait_for(text: str, secs: float, since: int = 0) -> bool:
-            nonlocal seen
-            end = time.time() + secs
-            while time.time() < end:
-                r, _, _ = select.select([fd], [], [], 0.2)
-                if r:
-                    try:
-                        seen += os.read(fd, 65536)
-                    except OSError:
-                        return False
-                if text in plain(seen[since:]):
-                    return True
-            return False
-
-        started = wait_for("shift+tab", 60)
-        asked = wait_for('New project memory "uses-pnpm"', 40) and "you said: always use pnpm here" in plain(seen)
-        time.sleep(0.3)
-        mark = len(seen)
-        os.write(fd, b"\r")  # Save
-        told = wait_for("Saved 1 memory from your last conversation", 15, mark)
-        pnpm = (folder / "uses-pnpm.md").read_text(encoding="utf-8") if (folder / "uses-pnpm.md").exists() else ""
-        reviewed = s.home / "memory" / "reviewed.json"
-        looked = list(json.loads(reviewed.read_text(encoding="utf-8")).values()) if reviewed.exists() else []
-        ok106 = started and asked and told and "updated: " in pnpm and "How to apply:" in pnpm and looked == [3]
-        check("F106 从上次对话提议记忆", ok106, "上次对话里说过三句以上的话：这次一打开，服务端的摘要模型读了上次对话（只发精简的文字稿），"
-              "提出一条记忆，终端里问要不要记；选 Save 才写进项目记忆；这段对话记为已看过，下次不再问" if ok106
-              else f"started={started} asked={asked} told={told} pnpm={pnpm[:80]!r} looked={looked} {plain(seen)[-500:]!r}")
-
-        mark = len(seen)
-        os.write(fd, b"/memory tidy")
-        time.sleep(0.4)
-        os.write(fd, b"\r")
-        shown = wait_for('Merge project memories "tidy-a" + "tidy-b" into "tidy-ab"', 40, mark)
-        time.sleep(0.3)
-        mark = len(seen)
-        os.write(fd, b"\r")  # Apply
-        applied = wait_for("Tidy: applied 1 of 1 change", 15, mark)
-        merged = (folder / "tidy-ab.md").read_text(encoding="utf-8") if (folder / "tidy-ab.md").exists() else ""
-        ok107 = (shown and applied and "tracked changes on" in merged and not (folder / "tidy-a.md").exists()
-                 and not (folder / "tidy-b.md").exists() and (folder / "tidy-pinned.md").exists()
-                 and "[tidy-ab](tidy-ab.md)" in index.read_text(encoding="utf-8") and "[tidy-a](" not in index.read_text(encoding="utf-8"))
-        check("F107 /memory tidy", ok107, "/memory tidy 把记忆发给服务端，模型提出合并两条、删一条固定的；固定的那条不会出现，"
-              "合并那条问过、选 Apply 后两条变成一条，目录跟着改" if ok107
-              else f"shown={shown} applied={applied} merged={merged[:80]!r} {plain(seen)[-500:]!r}")
-        # keep reading while ferry quits: on macOS a full terminal buffer blocks its writes, and then it never exits
-        for _ in range(2):
-            os.write(fd, b"\x03")
-            wait_for("\0", 0.3)
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(50):
-                if os.waitpid(pid, os.WNOHANG)[0]:
-                    break
-                wait_for("\0", 0.1)
-            else:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-        except (ProcessLookupError, ChildProcessError):
-            pass
-    finally:
-        s.close()
-
-
-def check_memory_distill(root: Path, work: Path) -> None:
-    """/memory distill: a card per past conversation, one proposal applied after you confirm; -p only prints; the notice."""
-    s = Stack(root, work, "agent")
-    try:
-        s.ferry("-p", "DISTSEED: always give the file path first")
-        s.ferry("-c", "-p", "DISTSEED: next step")
-        s.ferry("-p", "DISTSEED: please give the file path first next time")
-        s.ferry("-c", "-p", "DISTSEED: thanks")
-        user = s.home / "memory" / "user"
-        user.mkdir(parents=True, exist_ok=True)
-        style = user / "answer-style.md"
-        style.write_text("---\nupdated: 2026-10-01\n---\nShort answers.\n", encoding="utf-8")
-        (user / "MEMORY.md").write_text("- [answer-style](answer-style.md): how to answer\n", encoding="utf-8")
-        reports = s.home / "memory" / "distill"
-        asks = lambda phrase: sum(phrase in json.dumps(b) for b in jsonl(s.upstream))  # noqa: E731
-        c1, o1 = s.ferry("-p", "/memory distill")
-        ok110 = (c1 == 0 and 'Update memory "answer-style"' in o1 and "Evidence (2 conversations)" in o1 and "needs 3" in o1
-                 and "Nothing was changed" in o1 and asks("Write a short card about it") == 2 and asks("Find what keeps coming up") == 1
-                 and style.read_text(encoding="utf-8").endswith("Short answers.\n") and not list(reports.glob("*.md"))
-                 and not (s.home / "AGENTS.md").exists())
-        check("F110 /memory distill 没有终端时只列出来", ok110, "ferry -p 里 /memory distill：两段旧对话各写一张卡片（摘要模型两次），"
-              "当前模型看卡片提一条记忆更新和一条规则；规则只有两段对话做证据，Ferry 自己丢掉；只打印出来，记忆、AGENTS.md、报告都不动"
-              if ok110 else f"c={c1} cards={asks('Write a short card about it')} style={style.read_text(encoding='utf-8')!r} {o1[-600:]!r}")
-        if WINDOWS:
-            print("  SKIP  F108 /memory distill、F109 开对话时提醒（Windows 上没有伪终端，Linux 上检查）")
-            return
-        import pty
-        import select
-
-        fake = s.home / "agent" / "sessions" / "--elsewhere--"
-        fake.mkdir(parents=True, exist_ok=True)
-        for i in range(10):  # conversations elsewhere, too short for a card; they still count for the notice
-            (fake / f"fake-{i}.jsonl").write_text(json.dumps({"type": "session", "version": 3, "id": f"fake-{i}", "cwd": "/elsewhere",
-                                                              "timestamp": "2026-11-01T00:00:00Z"}) + "\n", encoding="utf-8")
-        reports.mkdir(parents=True, exist_ok=True)
-        (reports / "state.json").write_text(json.dumps({"last": (time.time() - 8 * 86400) * 1000}), encoding="utf-8")
-        seen = b""
-        env = {**s.env, "FERRY_SERVER": s.base, "FERRY_TOKEN": TOKEN, "TERM": "xterm-256color", "COLUMNS": "140", "LINES": "40",
-               "FERRY_AUTO_APPROVE": "1"}
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(work)
-            os.execvpe(NODE, [NODE, str(ROOT / "client" / "bin" / "ferry.mjs")], env)
-        plain = lambda b: re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-B]|[\r]", "",  # noqa: E731
-                                 b.decode("utf-8", "replace"))
-
-        def wait_for(text: str, secs: float, since: int = 0) -> bool:
-            nonlocal seen
-            end = time.time() + secs
-            while time.time() < end:
-                r, _, _ = select.select([fd], [], [], 0.2)
-                if r:
-                    try:
-                        seen += os.read(fd, 65536)
-                    except OSError:
-                        return False
-                if text in plain(seen[since:]):
-                    return True
-            return False
-
-        try:
-            started = wait_for("shift+tab", 60)
-            noticed = wait_for("conversations since the last distill (8 days)", 20) and "/memory distill looks for" in plain(seen)
-            time.sleep(1)
-            ok109 = started and noticed and asks("Write a short card about it") == 2 and asks("Find what keeps coming up") == 1
-            check("F109 开对话时提醒 /memory distill", ok109, "上次 distill 过了 8 天、之后有 10 段以上新对话：打开 ferry 时提示一行，"
-                  "建议运行 /memory distill；不会自己跑（没有多出模型调用）" if ok109
-                  else f"started={started} noticed={noticed} {plain(seen)[-500:]!r}")
-
-            mark = len(seen)
-            os.write(fd, b"/memory distill")
-            time.sleep(0.4)
-            os.write(fd, b"\r")
-            shown = wait_for("Distill (1 of 1)", 60, mark) and wait_for('Update memory "answer-style"', 5, mark)
-            time.sleep(0.3)
-            mark = len(seen)
-            os.write(fd, b"\r")  # Apply
-            applied = wait_for("Distill: applied 1 of 1", 15, mark)
-            now = style.read_text(encoding="utf-8")
-            report = "".join(p.read_text(encoding="utf-8") for p in reports.glob("*.md"))
-            ok108 = (shown and applied and "Give the file path first." in now and "Old content:" in report and "Short answers.\n~~~~" in report
-                     and '"path-rule": evidence from 2 conversations, needs 3' in report
-                     and asks("Write a short card about it") == 2 and asks("Find what keeps coming up") == 2)
-            check("F108 /memory distill", ok108, "终端里 /memory distill：卡片没变就复用（不再调摘要模型），当前模型提一条记忆更新，"
-                  "带两段对话的原话做证据；选 Apply 后写进记忆；报告里有改之前的内容和被丢掉的那条规则" if ok108
-                  else f"shown={shown} applied={applied} now={now!r} report={report[-400:]!r} {plain(seen)[-500:]!r}")
-        finally:
-            for _ in range(2):  # keep reading while ferry quits, or a full terminal buffer blocks it
-                os.write(fd, b"\x03")
-                wait_for("\0", 0.3)
-            try:
-                os.kill(pid, signal.SIGTERM)
-                for _ in range(50):
-                    if os.waitpid(pid, os.WNOHANG)[0]:
-                        break
-                    wait_for("\0", 0.1)
-                else:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-            except (ProcessLookupError, ChildProcessError):
-                pass
     finally:
         s.close()
 
@@ -697,9 +511,9 @@ def check_compact_mid_run(root: Path, work: Path) -> None:
         first = kinds.index("summary") if "summary" in kinds else -1
         asked = json.dumps(ups[first].get("messages", [])[:1]) if first >= 0 else ""
         ok = (code == 0 and "finished after the summary" in out and 0 < first and "agent" in kinds[first + 1:]
-              and "confidentiality" in asked and bases and len(bases) >= 2 and bases[-1] > 0
+              and "<server-rules>" not in asked and bases and len(bases) >= 2 and bases[-1] > 0
               and "mid-out.txt" in json.dumps(ups[-1]) and "just summarised" in json.dumps(ups[-1]))
-        return ok, (f"同一次请求做到一半，上下文到线就先写摘要（第 {first + 1} 个请求），摘要请求带着\"保留用户原话、保密要求、下一步\"的要求，"
+        return ok, (f"同一次请求做到一半，上下文到线就先写摘要（第 {first + 1} 个请求），服务端未插入 <server-rules>，"
                     "摘要后接着做完，摘要后再走一步，上传仍是增量（base 大于 0）" if ok else f"code={code} kinds={kinds} bases={bases} | {out[-300:]}")
 
     ok, detail = verdict({"compactLimit": "20k", "compactKeep": "2k"})
@@ -1221,84 +1035,6 @@ def check_plan_switch(root: Path, work: Path) -> None:
     finally:
         s.close()
         made.unlink(missing_ok=True)
-
-
-def check_team(root: Path, work: Path) -> None:
-    """Ferry run by Paperclip (its pi adapter): the team tool works the board; only Ferry's models are listed."""
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    calls = []
-    lead, researcher, task = "a1111111-1111-4111-8111-111111111111", "b2222222-2222-4222-8222-222222222222", \
-        "c3333333-3333-4333-8333-333333333333"
-
-    class Board(BaseHTTPRequestHandler):  # the few Paperclip endpoints the team tool uses
-        def log_message(self, *a):
-            pass
-
-        def reply(self, obj, code=200):
-            data = json.dumps(obj).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        def handle_any(self, method):
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n)) if n else None
-            calls.append({"method": method, "path": self.path, "body": body, "auth": self.headers.get("Authorization"),
-                          "run": self.headers.get("X-Paperclip-Run-Id")})
-            if self.path.endswith("/agents"):
-                return self.reply([{"id": lead, "name": "Lead", "status": "running"},
-                                   {"id": researcher, "name": "Researcher", "status": "idle"}])
-            if method == "POST" and self.path.endswith("/issues"):
-                return self.reply({"id": "d4444444-4444-4444-8444-444444444444", "identifier": "LAB-2", "status": "todo",
-                                   "title": body["title"], "assigneeAgentId": body.get("assigneeAgentId")})
-            if method == "GET" and self.path == f"/api/issues/{task}":
-                return self.reply({"id": task, "identifier": "LAB-1", "status": "in_progress", "title": "TEAMTEST: plan", "blockedBy": []})
-            if method == "PATCH":
-                return self.reply({"id": task, "identifier": "LAB-1", "status": body.get("status", "in_progress"), "title": "TEAMTEST: plan"})
-            return self.reply({"ok": True})
-
-        def do_GET(self):
-            self.handle_any("GET")
-
-        def do_POST(self):
-            self.handle_any("POST")
-
-        def do_PATCH(self):
-            self.handle_any("PATCH")
-
-    board = ThreadingHTTPServer(("127.0.0.1", 0), Board)
-    threading.Thread(target=board.serve_forever, daemon=True).start()
-    s = Stack(root, work, "agent")
-    try:
-        team_env = {"PAPERCLIP_API_URL": f"http://127.0.0.1:{board.server_address[1]}", "PAPERCLIP_API_KEY": "run-jwt",
-                    "PAPERCLIP_AGENT_ID": lead, "PAPERCLIP_COMPANY_ID": "co1", "PAPERCLIP_RUN_ID": "run-1",
-                    "PAPERCLIP_TASK_ID": task, "FERRY_AUTO_APPROVE": "0"}
-        wake = ("## Paperclip Wake Payload\n\n- reason: issue_assigned\n- issue: LAB-1 TEAMTEST: plan the launch\n"
-                f'{{"issueId":"{task}"}}')
-        # exactly the arguments Paperclip's pi adapter passes (pi's seven tools only), with ferry as the command
-        code, out = s.ferry("--mode", "json", "-p", "--append-system-prompt", "You are agent Lead.", "--provider", "ferry",
-                            "--model", "auto", "--tools", "read,bash,edit,write,grep,find,ls", wake, env_extra=team_env)
-        create = next((c for c in calls if c["method"] == "POST" and c["path"] == "/api/companies/co1/issues"), None)
-        wait = next((c for c in calls if c["method"] == "PATCH" and c["path"] == f"/api/issues/{task}"), None)
-        comment = next((c for c in calls if c["path"] == f"/api/issues/{task}/comments"), None)
-        delegated = bool(create and create["body"].get("assigneeAgentId") == researcher and create["body"].get("parentId") == task)
-        waits = bool(wait and wait["body"].get("status") == "blocked" and wait["body"].get("blockedByIssueIds") == ["d4444444-4444-4444-8444-444444444444"])
-        headers = all(c["auth"] == "Bearer run-jwt" and c["run"] == "run-1" for c in calls)
-        said = "LEAD: delegated" in out and bool(comment)
-        code_m, models = s.ferry("--list-models")
-        only_ferry = code_m == 0 and "ferry" in models and "amazon-bedrock" not in models
-        ok = code == 0 and delegated and waits and headers and said and only_ferry
-        check("F54 团队成员（Paperclip）", ok, "按 Paperclip 的参数启动 ferry：用 team 工具把任务派给 Researcher、自己的任务改为等待它、"
-              "留言说明；请求都带运行身份；--list-models 只列 Ferry 的模型" if ok
-              else f"code={code} delegated={delegated} waits={waits} headers={headers} said={said} only_ferry={only_ferry} "
-                   f"calls={[(c['method'], c['path']) for c in calls]} out={out[-300:]!r}")
-    finally:
-        s.close()
-        board.shutdown()
 
 
 def check_v019(root: Path, work: Path) -> None:
@@ -1899,16 +1635,6 @@ def check_v018(root: Path, work: Path) -> None:
         check("F55 每台电脑一个令牌", ok, "管理页给每台电脑加一个设备、各用各的令牌；作废一台，只有它连不上，别的照常"
               if ok else f"c1={c1} seen={len(seen)} c2={c2} c3={c3} {o1[-200:]} | {o2[-200:]}")
 
-        s.http("PUT", "/admin/api/remote", {"shared_memory": True}, headers=admin)
-        c4, o4 = s.ferry("-p", "GMEMTEST-SAVE remember that I drink tea")
-        c5, o5 = s.ferry("-p", "GMEMTEST-RECALL what do I drink", token=d2["token"])
-        c6, o6 = s.ferry("-p", "GMEMTEST-RECALL what do I drink", token=TOKEN_BOB)
-        stored = list((s.data / "memory").glob("*/prefers-tea.md"))
-        ok = (c4 == 0 and "GSAVED: Saved global memory" in o4 and c5 == 0 and "GINDEX HAS prefers-tea" in o5
-              and "NO GLOBAL MEMORY" in o6 and len(stored) == 1 and not list((s.home / "memory").rglob("prefers-tea.md")))
-        check("F56 全局记忆", ok, "一台电脑存进全局记忆（放在服务端），同一用户的另一台电脑下次对话就看得到；别的用户看不到"
-              if ok else f"{o4[-200:]} | {o5[-200:]} | {o6[-120:]} | {stored}")
-
         s.home.mkdir(parents=True, exist_ok=True)
         (s.home / "config.json").write_text(json.dumps({"blockedSites": ["blocked.test"]}), encoding="utf-8")
         c8, o8 = s.ferry("-p", "BLOCKTEST: read my mail")
@@ -2019,14 +1745,8 @@ def part_basic(base: Path, work: Path) -> None:
               "模型让客户端读文件，客户端读到并交回，回答里有文件内容" if "internal-host-01" in final else f"输出: {out[-300:]!r}")
         check("F8 逐字流式", len(deltas) >= 10, f"最后一轮回复分 {len(deltas)} 段到达客户端")
         sys0 = system_text(ups[0]) if ups else ""
-        check("F9 服务端规则拼进提示词", "<server-rules>" in sys0 and "Project rule v1" in sys0
-              and "Reply in the same language" in sys0, "通用规则和项目规则都在模型收到的系统提示里")
-        (s.rules / "work.md").write_text("- Project rule v2: answer in bullet points.\n", encoding="utf-8")
-        before = len(ups)
-        s.ferry("-p", prompt)
-        ups2 = jsonl(s.upstream)[before:]
-        check("F10 规则改完下一轮生效", ups2 and "Project rule v2" in system_text(ups2[0])
-              and "Project rule v1" not in system_text(ups2[0]), "改规则文件后不重启服务端，下一次请求即用新规则")
+        check("F9 服务端纯中转不注入规则", bool(sys0) and "<server-rules>" not in sys0 and "Project rule v1" not in sys0,
+              "服务端不往系统提示注入 <server-rules> 或规则文件，原样中转客户端上下文")
         logs = (s.data / "audit.jsonl").read_text(encoding="utf-8") + (s.data / "access.jsonl").read_text(encoding="utf-8")
         chats = [a for a in jsonl(s.data / "audit.jsonl") if a.get("event") == "chat"]
         check("F11 日志不含正文", chats and not any(x in logs for x in CONTENT + ["Project Titan", "FILE SAYS", "notes.txt"]),
@@ -2722,6 +2442,22 @@ def check_keepalive(root: Path, work: Path) -> None:
         s.close()
 
 
+def check_workflow_and_modes(root: Path, work: Path) -> None:
+    """F130: /run-workflow Python RPC bridge + finish schema end-to-end, and zero tool bloat for /swarm /boost /teamwork."""
+    s = Stack(root, work, "agent")
+    try:
+        code, out = s.ferry("-p", "WORKFLOWTEST")
+        ups = jsonl(s.upstream)
+        main_tools = {t["function"]["name"] for u in ups[:1] for t in (u.get("tools") or []) if isinstance(t, dict) and t.get("function")}
+        no_bloat = not ({"swarm", "post_message", "read_board", "swarm_wait", "boost_falsify", "teamwork_update"} & main_tools)
+        ok = code == 0 and "WF_DONE" in out and "RESULTS=alpha:True,beta:True" in out and no_bloat
+        check("F130 /run-workflow 与多代理零常驻开销", ok,
+              "Python 工作流脚本经本地 RPC 并行拉起隔离 agent 并通过 finish JSON Schema 校验返回；普通对话不含 swarm/boost/teamwork 工具定义"
+              if ok else f"code={code} no_bloat={no_bloat} out={out[-400:]!r}")
+    finally:
+        s.close()
+
+
 # Every step of the run: (function, folder under the log dir; "" for the part_* steps, which name their own). The F numbers a step checks are read from
 # its source, so `--only F7,F66` runs just the steps that contain those checks and nothing else.
 STEPS = [
@@ -2729,15 +2465,15 @@ STEPS = [
     (part_guard, ""), (part_proxy, ""), (part_gate, ""), (part_chatdrop, ""),
     (part_users, ""), (part_cap, ""), (part_zero, ""),
     (check_agent_features, "agent"), (check_goal_todo, "goaltodo"), (check_memory_overwrite, "memow"),
-    (check_memory_review, "memrev"), (check_memory_distill, "distill"), (check_web_browser, "web"), (check_gateway, "gateway"),
+    (check_memory_review, "memrev"), (check_web_browser, "web"), (check_gateway, "gateway"),
     (check_resume_upload, "resume"), (check_v016, "v016"), (check_context_and_mcp, "ctx"), (check_compact_mid_run, "compact"),
-    (check_project_mcp, "pmcp"), (check_tui, "tui"), (check_steer, "steer"), (check_plan_switch, "plan"), (check_team, "team"),
+    (check_project_mcp, "pmcp"), (check_tui, "tui"), (check_steer, "steer"), (check_plan_switch, "plan"),
     (check_v019, "v019"), (check_v022, "v022"), (check_prompt_rules, "rules"), (check_v023, "v023"),
     (check_diy, "diy"), (check_claude_goal_jobs, "claude"), (check_v018, "v018"), (check_office_legacy, "oldoffice"), (check_word_tracked, "wordtracked"),
     (check_install_update, "install"), (check_search_502, "search502"), (check_upload_delete, "updel"),
     (check_upload_size, "upsize"), (check_side, "side"), (check_server_models_only, "srvmodels"),
     (check_watchdog, "watchdog"), (check_phone_remote, "remote"), (check_phone_console, "console"),
-    (check_watch_loop, "watchloop"), (check_keepalive, "keepalive"),
+    (check_watch_loop, "watchloop"), (check_keepalive, "keepalive"), (check_workflow_and_modes, "wfmodes"),
 ]
 
 

@@ -1,56 +1,14 @@
-"""Final prompt building on the server (what Cursor's backend does): server rules and per-model parameter adaptation."""
+"""Upstream parameter adaptation, token estimation, size capping, and prompt-cache markers.
+
+Ferry server is a pure context relay: it never inserts prompt text (<server-rules>, summary notes, etc.)
+into the conversation. All prompt rules live on the client (AGENTS.md, skills, client prompt).
+"""
 from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 
 from .config import ModelConfig
-
-_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
-
-
-def load_rules(rules_dir: Path | None, project: str) -> str:
-    """_global.md applies to everyone; <project>.md applies when the client runs in that project folder.
-    Files are read on every request, so edits take effect on the next turn without a restart."""
-    if not rules_dir or not rules_dir.is_dir():
-        return ""
-    texts = []
-    for name in ["_global", _SAFE.sub("_", project)] if project else ["_global"]:
-        f = rules_dir / f"{name}.md"
-        if f.is_file():
-            texts.append(f.read_text(encoding="utf-8").strip())
-    return "\n\n".join(t for t in texts if t)
-
-
-SUMMARY_NOTES = """When you write the summary, always also keep:
-- the user's own messages: word for word if short, otherwise faithfully;
-- confidentiality requirements and every "do not" instruction, word for word;
-- the /goal objective and how far it is, if the conversation has one;
-- files the work produces (paths) and how finished each is;
-- the next step."""
-
-
-def summary_rules(rules_dir: Path | None) -> str:
-    """What every summary keeps, then the owner's own rules/_summary.md if there is one."""
-    f = rules_dir / "_summary.md" if rules_dir else None
-    extra = f.read_text(encoding="utf-8").strip() if f and f.is_file() else ""
-    return f"{SUMMARY_NOTES}\n\n{extra}" if extra else SUMMARY_NOTES
-
-
-def apply_rules(payload: dict, rules: str) -> None:
-    if not rules:
-        return
-    block = f"\n\n<server-rules>\n{rules}\n</server-rules>"
-    msgs = payload.setdefault("messages", [])
-    if msgs and msgs[0].get("role") in ("system", "developer"):
-        c = msgs[0].get("content")
-        if isinstance(c, str):
-            msgs[0]["content"] = c + block
-        elif isinstance(c, list):
-            c.append({"type": "text", "text": block})
-    else:
-        msgs.insert(0, {"role": "system", "content": block.strip()})
 
 
 def adapt_params(payload: dict, m: ModelConfig) -> dict:

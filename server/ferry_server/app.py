@@ -33,8 +33,6 @@ from starlette.background import BackgroundTask
 from . import PROTOCOL, __version__
 from .config import STALL_DEFAULT, Config, provider_labels, refresh_models
 from .devices import Devices
-from . import globalmem
-from . import memreview
 from . import remote
 from . import report as reports
 from . import search as web_search
@@ -46,8 +44,8 @@ from .usage import cost as usage_cost
 from .fit import anthropic_answer, openai_answer, summarize, summary_prompt
 from .responses import chat_lines, from_responses, responses_url, to_responses
 from .pool import RETRY_STATUSES, RETRY_WAIT_S, TRANSIENT_STATUSES, Pool, groups, retry_delay
-from .prompt import (adapt_params, add_cache_marks, apply_rules, cap_upstream, estimate_tokens, load_rules, overflow_message,
-                     restore_cache_marks, summary_rules, wants_cache_marks)
+from .prompt import (adapt_params, add_cache_marks, cap_upstream, estimate_tokens, overflow_message,
+                     restore_cache_marks, wants_cache_marks)
 from .store import BaseMismatch, MissingBlobs, Store
 
 
@@ -219,11 +217,6 @@ def prompt_part_bytes(payload: dict) -> dict[str, int]:
         elif isinstance(value, list):
             stack.extend(value)
     return counts
-
-
-def without_placeholder_note(rules: str) -> str:
-    """Rule files written before 0.26 still tell the model about redaction placeholders, which no longer exist."""
-    return "\n".join(l for l in rules.splitlines() if "[FERRY-...]" not in l).strip()
 
 
 async def pass_sse(lines, usage_out: dict, state: dict | None = None):
@@ -812,49 +805,6 @@ def create_app(cfg: Config) -> FastAPI:
         write(audit_log, event="notify", user=request.state.user, kind=str(b.get("kind") or ""), ok=ok, link=bool(link))
         return {"ok": ok, **({"error": err} if err else {})}
 
-    # ---------- global memory, shared by all of a user's computers (off unless switched on) ----------
-
-    def memory_off():
-        return JSONResponse({"error": {"message": "global memory is off on this Ferry server (admin page: 设备和记忆)"}},
-                            status_code=403)
-
-    @app.get("/v1/ferry/memory")
-    async def memory_index(request: Request):
-        if not cfg.shared_memory:
-            return {"enabled": False, "index": ""}
-        return {"enabled": True, "index": globalmem.index(cfg.data_dir, request.state.user or "")}
-
-    @app.get("/v1/ferry/memory/{name}")
-    async def memory_read(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        text = globalmem.read(cfg.data_dir, request.state.user or "", name)
-        if text is None:
-            return JSONResponse({"error": {"message": f'no global memory named "{name}"'}}, status_code=404)
-        return {"name": globalmem.slug(name), "content": text}
-
-    @app.put("/v1/ferry/memory/{name}")
-    async def memory_save(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        b = json.loads(await request.body() or b"{}")
-        try:
-            n = globalmem.save(cfg.data_dir, request.state.user or "", name, str(b.get("description") or ""),
-                               str(b.get("content") or ""))
-        except ValueError as e:
-            return JSONResponse({"error": {"message": str(e)}}, status_code=400)
-        write(audit_log, event="memory_save", user=request.state.user, device=request.state.device_name, name=n)
-        return {"ok": True, "name": n}
-
-    @app.delete("/v1/ferry/memory/{name}")
-    async def memory_delete(name: str, request: Request):
-        if not cfg.shared_memory:
-            return memory_off()
-        had = globalmem.delete(cfg.data_dir, request.state.user or "", name)
-        write(audit_log, event="memory_delete", user=request.state.user, device=request.state.device_name,
-              name=globalmem.slug(name))
-        return {"ok": True, "existed": had}
-
     @app.post("/v1/ferry/have")
     async def have(request: Request):
         """After a restart or /resume the client asks whether the server still has the conversation, tools or blobs."""
@@ -923,11 +873,6 @@ def create_app(cfg: Config) -> FastAPI:
             return api_changed(request, "openai", model)
 
         project = unquote(request.headers.get("x-ferry-project", ""))  # sent URL-encoded: folder names can be Chinese
-        rules = load_rules(cfg.rules_dir, project)
-        rules = without_placeholder_note(rules)
-        if purpose == "summary":
-            rules = f"{rules}\n\n{summary_rules(cfg.rules_dir)}".strip()
-        apply_rules(payload, rules)
         user = request.state.user
         trimmed, size = cap_upstream(payload, cfg.max_upstream_bytes)
         if cfg.max_upstream_bytes and size > cfg.max_upstream_bytes:
@@ -1154,7 +1099,7 @@ def create_app(cfg: Config) -> FastAPI:
     async def anthropic_messages(request: Request):
         """Claude through its own Messages API (prompt caching, thinking, images). The client's pi sends a normal
         Anthropic request in which the conversation is replaced by a reference to the server's copy (synced like
-        the OpenAI-style requests); the system prompt travels as the first synced item. Redaction does not apply."""
+        the OpenAI-style requests); the system prompt travels as the first synced item."""
         started = time.time()
         reload()
         payload = json.loads(await request.body())
@@ -1185,14 +1130,6 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"type": "error", "error": {"type": "authentication_error", "message":
                                  f"the Ferry server has no API key for model {model.id}: add it on the admin page"}}, status_code=503)
         project = unquote(request.headers.get("x-ferry-project", ""))
-        rules = without_placeholder_note(load_rules(cfg.rules_dir, project))
-        if purpose == "summary":
-            rules = f"{rules}\n\n{summary_rules(cfg.rules_dir)}".strip()
-        if rules:  # after the client's own (cached) system prompt
-            system = payload.get("system") or []
-            if isinstance(system, str):
-                system = [{"type": "text", "text": system}]
-            payload["system"] = [*system, {"type": "text", "text": f"<server-rules>\n{rules}\n</server-rules>"}]
         tokens_est = estimate_tokens(payload)
         limit = limit_of(model)
         if purpose == "summary":
@@ -1385,7 +1322,6 @@ def create_app(cfg: Config) -> FastAPI:
     reports.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     web_search.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     side.mount(app, cfg, client, lambda **row: write(audit_log, **row), lambda: live.store, key, limit_of)
-    memreview.mount(app, cfg, client, lambda **row: write(audit_log, **row))
     console_link = remote.mount(app, cfg, lambda **row: write(audit_log, **row))
     watchdog.mount(app, cfg, lambda **row: write(audit_log, **row), console_link)
     return app

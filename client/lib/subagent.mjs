@@ -10,7 +10,9 @@
 // and general (same tools as the main agent).
 // Your own: Markdown files with a name/description/tools header in
 //   <project>/.ferry/agents/, <project>/.claude/agents/ (Claude Code's format) or <FERRY_HOME>/agents/.
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
@@ -31,8 +33,190 @@ export const SUBAGENT_SOFT_STEPS = 24; // read-only search subagents are nudged 
 export const SUBAGENTS_DIR = join(FERRY_HOME, "subagents");
 const TRANSCRIPT_RESULT_BYTES = 4 * 1024;
 const TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024;
-// no nesting; the task list, goal and background jobs belong to the main agent
-const NOT_FOR_SUBAGENTS = new Set(["task", "task_batch", "todo", "ask_user", "switch_mode", "goal_update", "job_start", "job_output", "job_stop", "project_resources"]);
+// no nesting; the task list, goal, workflows, swarm and background jobs belong to the main agent
+const NOT_FOR_SUBAGENTS = new Set([
+	"task", "task_batch", "todo", "ask_user", "switch_mode", "goal_update",
+	"job_start", "job_output", "job_stop", "project_resources",
+	"run_workflow", "swarm", "post_message", "read_board", "swarm_wait",
+	"boost_falsify", "teamwork_update", "finish",
+]);
+
+function deepEqual(a, b) {
+	if (a === b) return true;
+	if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+	if (Array.isArray(a) !== Array.isArray(b)) return false;
+	if (Array.isArray(a)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+	const ka = Object.keys(a), kb = Object.keys(b);
+	return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));
+}
+
+function typeOfJson(v) {
+	if (v === null) return "null";
+	if (Array.isArray(v)) return "array";
+	if (typeof v === "number") return Number.isInteger(v) ? "integer" : "number";
+	return typeof v;
+}
+
+/** Zero-dependency JSON Schema validator returning a list of human-readable errors (empty = valid). */
+export function validateJsonSchema(value, schema, path = "$") {
+	if (schema === undefined || schema === null || schema === true) return [];
+	if (schema === false) return [`${path}: value is disallowed by schema`];
+	if (typeof schema === "string") {
+		try {
+			schema = JSON.parse(schema);
+		} catch (e) {
+			return [`${path}: invalid JSON schema string (${e.message})`];
+		}
+	}
+	if (typeof schema !== "object") return [];
+	const errs = [];
+	if (Object.hasOwn(schema, "const") && !deepEqual(value, schema.const)) {
+		errs.push(`${path}: must equal ${JSON.stringify(schema.const)}`);
+	}
+	if (Array.isArray(schema.enum) && !schema.enum.some((e) => deepEqual(value, e))) {
+		errs.push(`${path}: must be one of ${JSON.stringify(schema.enum)}`);
+	}
+	if (Array.isArray(schema.anyOf) && !schema.anyOf.some((sub) => validateJsonSchema(value, sub, path).length === 0)) {
+		errs.push(`${path}: did not match any schema in anyOf`);
+	}
+	if (Array.isArray(schema.oneOf)) {
+		const matched = schema.oneOf.filter((sub) => validateJsonSchema(value, sub, path).length === 0).length;
+		if (matched !== 1) errs.push(`${path}: must match exactly one schema in oneOf (matched ${matched})`);
+	}
+	if (schema.type !== undefined) {
+		const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+		const actual = typeOfJson(value);
+		const ok = allowed.some((t) => t === actual || (t === "number" && actual === "integer"));
+		if (!ok) {
+			errs.push(`${path}: expected ${allowed.join("|")}, got ${actual}`);
+			return errs;
+		}
+	}
+	if (typeof value === "string") {
+		if (typeof schema.minLength === "number" && value.length < schema.minLength) errs.push(`${path}: length < ${schema.minLength}`);
+		if (typeof schema.maxLength === "number" && value.length > schema.maxLength) errs.push(`${path}: length > ${schema.maxLength}`);
+		if (typeof schema.pattern === "string") {
+			try {
+				if (!new RegExp(schema.pattern).test(value)) errs.push(`${path}: does not match pattern ${schema.pattern}`);
+			} catch {
+				// ignore malformed regex in user schema
+			}
+		}
+	} else if (typeof value === "number") {
+		if (typeof schema.minimum === "number" && value < schema.minimum) errs.push(`${path}: ${value} < ${schema.minimum}`);
+		if (typeof schema.maximum === "number" && value > schema.maximum) errs.push(`${path}: ${value} > ${schema.maximum}`);
+		if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) errs.push(`${path}: ${value} <= ${schema.exclusiveMinimum}`);
+		if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) errs.push(`${path}: ${value} >= ${schema.exclusiveMaximum}`);
+	} else if (Array.isArray(value)) {
+		if (typeof schema.minItems === "number" && value.length < schema.minItems) errs.push(`${path}: fewer than ${schema.minItems} items`);
+		if (typeof schema.maxItems === "number" && value.length > schema.maxItems) errs.push(`${path}: more than ${schema.maxItems} items`);
+		if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
+			for (let i = 0; i < value.length; i++) errs.push(...validateJsonSchema(value[i], schema.items, `${path}[${i}]`));
+		}
+	} else if (value && typeof value === "object") {
+		if (Array.isArray(schema.required)) {
+			for (const k of schema.required) {
+				if (!Object.hasOwn(value, k) || value[k] === undefined) errs.push(`${path}.${k}: required property is missing`);
+			}
+		}
+		const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+		for (const [k, v] of Object.entries(value)) {
+			if (Object.hasOwn(props, k)) {
+				errs.push(...validateJsonSchema(v, props[k], `${path}.${k}`));
+			} else if (schema.additionalProperties === false) {
+				errs.push(`${path}.${k}: additional property is not allowed`);
+			} else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+				errs.push(...validateJsonSchema(v, schema.additionalProperties, `${path}.${k}`));
+			}
+		}
+	}
+	return errs;
+}
+
+/**
+ * Extension giving an isolated agent a schema-validated `finish` tool.
+ * `state.schema` can be updated between turns on stateful agents.
+ */
+export function createFinishExtension(initialSchema) {
+	const state = {
+		schema: typeof initialSchema === "string" ? JSON.parse(initialSchema) : (initialSchema ?? { type: "string" }),
+		done: false,
+		value: undefined,
+		reset(nextSchema) {
+			if (nextSchema !== undefined) state.schema = typeof nextSchema === "string" ? JSON.parse(nextSchema) : nextSchema;
+			state.done = false;
+			state.value = undefined;
+		},
+	};
+	const factory = (p) => {
+		p.registerTool({
+			name: "finish",
+			label: "Finish",
+			description: "Submit your final structured answer matching the required JSON schema. You MUST call this tool before ending your turn.",
+			promptSnippet: "Submit the required final structured JSON result",
+			parameters: Type.Object({
+				result: Type.Any({ description: "The final result value matching the required JSON schema" }),
+			}),
+			async execute(_id, params) {
+				let val = params?.result;
+				const wantsString = state.schema?.type === "string" || (Array.isArray(state.schema?.type) && state.schema.type.includes("string"));
+				if (typeof val === "string" && !wantsString) {
+					try {
+						val = JSON.parse(val);
+					} catch {
+						// leave as string so validator reports type mismatch cleanly
+					}
+				}
+				const errs = validateJsonSchema(val, state.schema);
+				if (errs.length) {
+					throw new Error(`finish result does not match required schema:\n- ${errs.join("\n- ")}\nFix the shape and call finish again.`);
+				}
+				state.done = true;
+				state.value = val;
+				return { content: [{ type: "text", text: "Result accepted. Stop now and do not call any more tools." }], details: { accepted: true } };
+			},
+		});
+		p.on("before_agent_start", (event) => {
+			event.systemPromptOptions.sections.ferry_finish =
+				"When you finish this turn, you MUST call the `finish` tool with `{ \"result\": ... }` strictly matching this JSON Schema:\n" +
+				"```json\n" + JSON.stringify(state.schema, null, 2) + "\n```\n" +
+				"Do not stop with plain text alone; ending without a valid `finish` call fails the task.";
+		});
+	};
+	return { state, factory };
+}
+
+/** Create a detached git worktree under <FERRY_HOME>/worktrees for isolated parallel edits. */
+export function createGitWorktree(cwd, name = "worker") {
+	const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", windowsHide: true });
+	if (top.status !== 0 || !top.stdout.trim()) {
+		throw new Error(`workspace "share" requires a git repository (cwd: ${cwd})`);
+	}
+	const repoRoot = top.stdout.trim();
+	const slug = String(name || "worker").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "worker";
+	const dir = join(FERRY_HOME, "worktrees", `${slug}-${randomBytes(4).toString("hex")}`);
+	mkdirSync(join(FERRY_HOME, "worktrees"), { recursive: true });
+	const add = spawnSync("git", ["worktree", "add", "--detach", dir, "HEAD"], { cwd: repoRoot, encoding: "utf8", windowsHide: true });
+	if (add.status !== 0) {
+		throw new Error(`git worktree add failed: ${(add.stderr || add.stdout || "").trim()}`);
+	}
+	return { repoRoot, dir };
+}
+
+/** Remove a git worktree created by createGitWorktree. */
+export function removeGitWorktree(repoRoot, dir) {
+	if (!dir) return;
+	try {
+		spawnSync("git", ["worktree", "remove", "--force", dir], { cwd: repoRoot || process.cwd(), encoding: "utf8", windowsHide: true });
+	} catch {
+		// fall through to filesystem cleanup
+	}
+	try {
+		rmSync(dir, { recursive: true, force: true });
+	} catch {
+		// ignore best-effort cleanup failure
+	}
+}
 
 // At most cfg.maxParallel subagents run at once (task, background task, task_batch); the others wait for a slot, so a
 // big batch does not flood the Ferry server or the model provider.
@@ -313,6 +497,100 @@ export function createSubagents(cfg, deps) {
 		const agents = discoverAgents(process.cwd());
 		const keeper = createKeeper();
 		pi.on("session_shutdown", () => keeper.clear());
+		// Shared isolated session builder for workflow.mjs, swarm.mjs, boost.mjs, teamwork.mjs.
+		cfg.openAgentSession = async ({
+			agent: agentName = "general",
+			label = "agent",
+			ctx,
+			cwd,
+			claims,
+			extraExtensions = [],
+			extraTools = [],
+			toolsOverride,
+			modelOverride,
+			thinkingLevel,
+			rolePrompt,
+			disableBudgetGuard = false,
+		}) => {
+			const dir = cwd ?? ctx?.cwd ?? process.cwd();
+			const found = typeof agentName === "object" && agentName
+				? agentName
+				: discoverAgents(dir).find((a) => a.name === agentName) ?? discoverAgents(dir).find((a) => a.name === "general");
+			if (!found) throw new Error(`No agent named "${agentName}"`);
+			return openSession({
+				cfg, deps, agent: found, label, ctx, cwd: dir, pi, claims,
+				extraExtensions, extraTools, toolsOverride, modelOverride, thinkingLevel, rolePrompt, disableBudgetGuard,
+			});
+		};
+
+		// Shared schema-validated single-turn agent runner (bounded by maxParallel slots).
+		cfg.runStructuredAgent = async ({
+			agent: agentName = "general",
+			prompt,
+			schema,
+			description = "structured task",
+			role,
+			model,
+			thinkingLevel,
+			cwd,
+			ctx,
+			signal,
+			tools,
+			toolsOverride,
+			disableBudgetGuard = false,
+		}) => {
+			const dir = cwd ?? ctx?.cwd ?? process.cwd();
+			const finishExt = createFinishExtension(schema);
+			const t = trackSubagent(`${role || agentName}: ${description}`);
+			const stop = () => t.job.controller.abort();
+			signal?.addEventListener("abort", stop, { once: true });
+			try {
+				const out = await withSlot(Math.max(1, Number(cfg.maxParallel) || 3), async () => {
+					const session = await cfg.openAgentSession({
+						agent: agentName,
+						label: `#${t.job.id} ${role || agentName} (${description})`,
+						ctx,
+						cwd: dir,
+						extraExtensions: [{ name: "ferry-finish", factory: finishExt.factory }],
+						extraTools: ["finish", ...(tools ?? [])],
+						toolsOverride,
+						modelOverride: model,
+						thinkingLevel,
+						rolePrompt: role ? `${role}\n\nWork autonomously and call \`finish\` with the exact JSON schema when done.` : undefined,
+						disableBudgetGuard,
+					});
+					const transcript = createTranscript(transcriptPath(t.job.id, role || agentName, description), `Agent ${t.job.id}: ${role || agentName}: ${description}`);
+					Object.assign(t.job, { agent: role || agentName, transcript: transcript.file });
+					try {
+						const found = discoverAgents(dir).find((a) => a.name === agentName) ?? { name: agentName };
+						const r = await runSubagent({ session, agent: found, id: undefined, params: { description, prompt }, signal: t.job.controller.signal, job: t.job, transcript });
+						if (!finishExt.state.done && !t.job.controller.signal.aborted) {
+							await runSubagent({
+								session,
+								agent: found,
+								id: undefined,
+								params: { description: `${description} (finish)`, prompt: "You ended without calling the `finish` tool. Call `finish` now with a JSON `result` strictly matching the required schema." },
+								signal: t.job.controller.signal,
+								job: t.job,
+								transcript,
+							});
+						}
+						if (!finishExt.state.done) throw new Error(`Agent "${role || agentName}" ended without calling finish() with a valid schema result`);
+						return { result: finishExt.state.value, text: r.content[0].text, turns: r.details.turns, steps: r.details.steps, usage: r.usage, transcript: transcript.file };
+					} finally {
+						session.dispose();
+					}
+				});
+				t.end(JSON.stringify(out.result).slice(0, 500));
+				return out;
+			} catch (e) {
+				t.end(undefined, String(e?.message ?? e));
+				throw e;
+			} finally {
+				signal?.removeEventListener("abort", stop);
+			}
+		};
+
 		// For other modules (goal.mjs reviews an "achieved" report): one run of a named agent in a fresh session, returning its
 		// report text. tools adds tools to the agent's own list. Counts as one of maxParallel; shown in /tasks while it runs.
 		cfg.runSubagent = async ({ agent: name, prompt, description, ctx, signal, tools }) => {
@@ -505,12 +783,21 @@ export function subagentBudgetGuard(agentName, maxSteps = SUBAGENT_SOFT_STEPS) {
 }
 
 /** A fresh session for the subagent, with its own Ferry provider (its own server conversation). */
-async function openSession({ cfg, deps, agent, label, ctx, cwd, pi, claims }) {
+async function openSession({
+	cfg, deps, agent, label, ctx, cwd, pi, claims,
+	extraExtensions = [], extraTools = [], toolsOverride, modelOverride, thinkingLevel, rolePrompt, disableBudgetGuard = false,
+}) {
 	const { createAgentSession, DefaultResourceLoader, SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const parentTools = pi.getActiveTools().filter((t) => !NOT_FOR_SUBAGENTS.has(t));
-	const tools = (agent.tools ?? parentTools).filter((t) => !NOT_FOR_SUBAGENTS.has(t));
-	const role = agent.prompt;
-	const chosenModel = pickModel(agent, ctx, cfg);
+	const baseTools = toolsOverride ?? (agent.tools ?? parentTools).filter((t) => !NOT_FOR_SUBAGENTS.has(t));
+	const tools = [...new Set([...baseTools, ...extraTools])];
+	const role = rolePrompt ?? agent.prompt;
+	let chosenModel = pickModel(agent, ctx, cfg);
+	if (modelOverride) {
+		chosenModel = typeof modelOverride === "object"
+			? modelOverride
+			: (findFerryModel(ctx?.modelRegistry, String(modelOverride).replace(/^[^/]*\//, "")) ?? chosenModel);
+	}
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: AGENT_DIR,
@@ -527,13 +814,14 @@ async function openSession({ cfg, deps, agent, label, ctx, cwd, pi, claims }) {
 			{ name: "ferry-big-outputs", factory: createBigOutputs(cfg) },
 			{ name: "ferry-web", factory: createWeb(cfg) },
 			{ name: "ferry-office", factory: createOffice(cfg) },
-			{ name: "ferry-subagent-budget", factory: subagentBudgetGuard(agent.name) },
-			{
+			...(!disableBudgetGuard ? [{ name: "ferry-subagent-budget", factory: subagentBudgetGuard(agent.name) }] : []),
+			...(role ? [{
 				name: "ferry-subagent-role",
 				factory: (p) => p.on("before_agent_start", (e) => {
 					e.systemPromptOptions.sections.ferry_subagent = role;
 				}),
-			},
+			}] : []),
+			...extraExtensions,
 		],
 	});
 	await loader.reload();
@@ -544,7 +832,7 @@ async function openSession({ cfg, deps, agent, label, ctx, cwd, pi, claims }) {
 		sessionManager: SessionManager.inMemory(cwd),
 		model: chosenModel,
 		// it thinks as much as the main conversation does (pi clamps the level to what the model can do)
-		thinkingLevel: pi.getThinkingLevel?.(),
+		thinkingLevel: thinkingLevel ?? pi.getThinkingLevel?.(),
 		tools,
 	});
 	return session;

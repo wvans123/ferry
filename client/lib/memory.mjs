@@ -3,11 +3,8 @@
 //   <FERRY_HOME>/memory/user/                    follows you into every project (your preferences, your corrections)
 //   <FERRY_HOME>/memory/projects/<name>-<hash>/  one folder per project folder (decisions, conventions, where things are)
 //
-// A third scope, global, lives on the Ferry server when its admin page has global memory on: shared by every
-// computer you log in from (your preferences, your terms). The two folders above stay on this computer.
-//
 // Each folder has MEMORY.md, an index with one line per memory (newest first), and one Markdown file per memory,
-// which starts with a small header (`updated: 2026-11-06`, and `pinned: true` for one that /memory tidy must leave alone).
+// which starts with a small header (`updated: 2026-11-06`).
 // Only the two indexes go into the system prompt; the model reads a memory when its line looks relevant.
 // The model writes memories with the `memory` tool, which can touch nothing outside these folders.
 import { unwrap } from "./text.mjs";
@@ -16,7 +13,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { basename, join } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { FERRY_HOME, serverHeaders } from "./config.mjs";
+import { FERRY_HOME } from "./config.mjs";
 
 export const MEMORY_ROOT = join(FERRY_HOME, "memory");
 const INDEX = "MEMORY.md";
@@ -30,11 +27,7 @@ export function projectDir(cwd) {
 	return join(MEMORY_ROOT, "projects", `${name}-${hash}`);
 }
 
-/** In a Paperclip team, each member also has a memory of its own (the project memory is the team's shared one). */
-const teamMember = () => (process.env.PAPERCLIP_AGENT_ID ?? "").replace(/[^\w-]+/g, "").slice(0, 64);
-
 export function scopeDir(scope, cwd) {
-	if (scope === "role" && teamMember()) return join(projectDir(cwd), "roles", teamMember());
 	return scope === "user" ? join(MEMORY_ROOT, "user") : projectDir(cwd);
 }
 
@@ -67,7 +60,7 @@ export function indexFullNote(dir) {
 	if (lines < INDEX_MAX_LINES * 0.8 && Buffer.byteLength(text) < INDEX_MAX_BYTES * 0.8) return "";
 	return `\n(This index is nearly full: ${lines} lines, ${Math.round(Buffer.byteLength(text) / 1024)} KB; only the first ` +
 		`${INDEX_MAX_LINES} lines or 16 KB are shown. When a task gives you a moment, merge memories that cover the same ` +
-		"point and delete stale ones. The user can also run /memory tidy.)";
+		"point and delete stale ones.)";
 }
 
 function writeIndexLine(dir, name, description) {
@@ -140,7 +133,7 @@ function dropIndexLine(dir, name) {
 const GUIDE = unwrap(`You have a memory that lasts across conversations. It is stored on the user's computer as Markdown files.
 There are two scopes:
 - user: about the user, in every project: their role, preferences, how they want you to work, corrections they gave you.
-- project: about this project folder: decisions and their reasons, conventions, where things live, known pitfalls.
+- project: about this project folder: decisions and their reasons, conventions, where things live, known pitfalls, pointers to key external docs or systems.
 
 Only the index of each scope is shown below, newest first. When an index line looks relevant to the task, read that
 memory with the memory tool (action "read") before relying on it; it tells you how old the memory is.
@@ -166,105 +159,26 @@ that a memory names, check that it still exists. If a memory disagrees with the 
 trust the code and the user, and fix the memory. Rules in AGENTS.md and the user's current instructions take
 priority over memories.`);
 
-// ---------- global scope: on the Ferry server ----------
-
-const global = { enabled: false, index: "", at: 0 };
-const GLOBAL_TTL = 5 * 60_000;
-
-async function serverJson(cfg, method, path, body) {
-	const res = await fetch(`${cfg.server}${path}`, { method, redirect: "manual", signal: AbortSignal.timeout(8000),
-		headers: serverHeaders(cfg, body ? { "Content-Type": "application/json" } : {}), body: body ? JSON.stringify(body) : undefined });
-	const json = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
-	if (!res.ok || !json) throw Object.assign(new Error(json?.error?.message ?? `the Ferry server answered HTTP ${res.status}`), { status: res.status });
-	return json;
-}
-
-/** Whether the server keeps a global memory, and its index; looked up at most every 5 minutes. */
-export async function refreshGlobal(cfg, force = false) {
-	if (!cfg?.server || cfg.globalMemory === false) return global;
-	if (!force && Date.now() - global.at < GLOBAL_TTL) return global;
-	try {
-		const r = await serverJson(cfg, "GET", "/v1/ferry/memory");
-		global.enabled = Boolean(r.enabled);
-		global.index = String(r.index ?? "");
-	} catch {
-		// an older server, or not reachable right now: keep what we had
-	}
-	global.at = Date.now();
-	return global;
-}
-
-async function runGlobal(cfg, params) {
-	const name = slug(params.name);
-	const text = (t) => ({ content: [{ type: "text", text: t }], details: { action: params.action, scope: "global", name } });
-	const g = await refreshGlobal(cfg, true);
-	if (!g.enabled) throw new Error("Global memory is off on the Ferry server (its admin page: 设备和手机). Use the user scope instead.");
-	if (params.action === "list" || (params.action === "read" && !name)) return text(g.index || "(no global memories yet)");
-	if (!name) throw new Error("name is required");
-	const path = `/v1/ferry/memory/${encodeURIComponent(name)}`;
-	if (params.action === "read") return text((await serverJson(cfg, "GET", path)).content);
-	if (params.action === "delete") {
-		await serverJson(cfg, "DELETE", path);
-		await refreshGlobal(cfg, true);
-		return text(`Deleted global memory "${name}".`);
-	}
-	if (params.action === "save") {
-		const content = String(params.content ?? "").trim();
-		if (!content) throw new Error("content is required");
-		if (!params.replace) {
-			let old = null;
-			try {
-				old = (await serverJson(cfg, "GET", path)).content;
-			} catch (e) {
-				if (e.status !== 404) throw new Error(`could not check whether memory ${name} exists: ${e.message}; try again`);
-			}
-			if (typeof old === "string" && old.trim() === content) return text(`Memory "${name}" already has this content; nothing to do.`);
-			if (typeof old === "string" && old.trim()) return text(exists("global", name, old));
-		}
-		const r = await serverJson(cfg, "PUT", path, { description: String(params.description ?? "").trim(), content });
-		await refreshGlobal(cfg, true);
-		return text(`Saved global memory "${r.name}" (on the Ferry server, for all your computers).`);
-	}
-	throw new Error(`unknown action ${params.action}`);
-}
-
-const GLOBAL_GUIDE = "\n" + unwrap(`There is also a global scope, kept on the user's Ferry server and shared by every computer they use Ferry on. Use it
-only for things about the user that should follow them everywhere (preferences, how they want you to work, terms
-they use). Never put content from their work there (code, documents, company or project details, names of people):
-that belongs in the project scope, which stays on this computer. When a memory fits both user and global, prefer global.`);
-
 /** The system prompt section: what memory is, plus the indexes. */
-export function memorySection(cwd, g = global) {
+export function memorySection(cwd) {
 	const user = loadIndex(scopeDir("user", cwd));
 	const project = loadIndex(scopeDir("project", cwd));
-	const team = teamMember() ? `
-
-${unwrap(`You are one member of a team. The project memory is shared by the whole team: save there what every member should
-know. A third scope, role, is yours alone: how you do your part of the work, what you learned doing it.`)}
-
-Your own (role) memory index:
-${loadIndex(scopeDir("role", cwd)) || "(empty)"}${indexFullNote(scopeDir("role", cwd))}` : "";
-	const glob = g.enabled ? `${GLOBAL_GUIDE}
-
-Global memory index (on the Ferry server, all computers):
-${g.index || "(empty)"}
-` : "";
 	return `${GUIDE}
-${glob}
+
 User memory index (this computer):
 ${user || "(empty)"}${indexFullNote(scopeDir("user", cwd))}
 
 Project memory index (${basename(cwd)}):
-${project || "(empty)"}${indexFullNote(scopeDir("project", cwd))}${team}`;
+${project || "(empty)"}${indexFullNote(scopeDir("project", cwd))}`;
 }
 
 const Params = Type.Object({
 	action: StringEnum(["save", "read", "delete", "list"], {
 		description: "save: create a memory (an existing name needs replace: true); read: show one memory (or the index without name); delete; list: both indexes",
 	}),
-	scope: Type.Optional(StringEnum(["user", "project", "role", "global"], {
-		description: "user: every project on this computer; project: this folder only (in a team: shared by all members); " +
-			"role: yours alone, only in a team; global: on the Ferry server, every computer of the user (only if it is on). Default project." })),
+	scope: Type.Optional(StringEnum(["user", "project"], {
+		description: "user: every project on this computer; project: this folder only. Default project.",
+	})),
 	name: Type.Optional(Type.String({ description: "Short file name, e.g. test-database or prefers-chinese-replies" })),
 	description: Type.Optional(Type.String({ description: "save: one line for the index, saying when this memory is useful" })),
 	content: Type.Optional(Type.String({ description: "save: the memory itself, in Markdown. Keep it short. For a rule: the rule, then a Why: line and a How to apply: line." })),
@@ -277,14 +191,13 @@ const exists = (scope, name, old) => `A ${scope} memory named "${name}" already 
 	'Merge what is still true in it into your new content and save again with replace: true, or save under another name.';
 
 function runMemory(params, cwd) {
-	const scope = params.scope === "user" ? "user" : params.scope === "role" && teamMember() ? "role" : "project";
+	const scope = params.scope === "user" ? "user" : "project";
 	const dir = scopeDir(scope, cwd);
 	const name = slug(params.name);
 	const text = (t) => ({ content: [{ type: "text", text: t }], details: { action: params.action, scope, name } });
 
 	if (params.action === "list") {
-		return text(`User memory:\n${loadIndex(scopeDir("user", cwd)) || "(empty)"}\n\nProject memory:\n${loadIndex(scopeDir("project", cwd)) || "(empty)"}` +
-			(teamMember() ? `\n\nYour own (role) memory:\n${loadIndex(scopeDir("role", cwd)) || "(empty)"}` : ""));
+		return text(`User memory:\n${loadIndex(scopeDir("user", cwd)) || "(empty)"}\n\nProject memory:\n${loadIndex(scopeDir("project", cwd)) || "(empty)"}`);
 	}
 	if (params.action === "read") {
 		if (!name) return text(loadIndex(dir) || `(no ${scope} memories yet)`);
@@ -329,10 +242,8 @@ export function describeMemory(cwd) {
 		`Project memory (${count(p)}): ${p}`,
 		loadIndex(p) || "  (empty)",
 		"",
-		"They are plain Markdown files: edit or delete them in any editor (a \"pinned: true\" line in a file's header keeps",
-		"/memory tidy away from it). Ask the agent to remember or forget something, run /memory tidy to merge and clean up,",
-		"/memory distill to learn from what keeps coming up in past conversations (you confirm each change), or turn memory",
-		"off with: ferry config set memory false",
+		"They are plain Markdown files: edit or delete them in any editor. Ask the agent to remember or forget something,",
+		"or turn memory off with: ferry config set memory false",
 	].join("\n");
 }
 
@@ -344,45 +255,34 @@ export function createMemory(cfg) {
 		pi.registerTool({
 			name: "memory",
 			label: "Memory",
-			description: "Read and write your memory that lasts across conversations (user scope and project scope). " +
+			description: "Read and write your local memory that lasts across conversations (user scope and project scope). " +
 				"Saving under a name that exists does not overwrite it: you get the old content back, then save again with replace: true. " +
 				"Only the indexes are in your instructions. Before a step that an index line is about, read that memory first and follow it; this matters most for lines that forbid or warn about something.",
-			promptSnippet: "Save, read and delete memories that last across conversations",
+			promptSnippet: "Save, read and delete local memories that last across conversations",
 			parameters: Params,
 			annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 			async execute(_id, params, _signal, _onUpdate, ctx) {
-				if (params.scope === "global") return runGlobal(cfg, params);
-				const r = runMemory(params, ctx?.cwd ?? process.cwd());
-				if (params.action === "list" && global.enabled) {
-					r.content[0].text += `\n\nGlobal memory (Ferry server):\n${global.index || "(empty)"}`;
-				}
-				return r;
+				return runMemory(params, ctx?.cwd ?? process.cwd());
 			},
 		});
-		pi.on("before_agent_start", async (event, ctx) => {
-			await refreshGlobal(cfg);
+		pi.on("before_agent_start", (event, ctx) => {
 			event.systemPromptOptions.sections.ferry_memory = memorySection(ctx?.cwd ?? process.cwd());
 		});
 		pi.registerCommand("memory", {
-			description: "Show what Ferry remembers; /memory <text> saves a note (for this project; /memory user <text>: all projects here; /memory global <text>: all your computers); /memory tidy: merge and clean up; /memory distill: learn from what keeps coming up in past conversations",
+			description: "Show what Ferry remembers; /memory <text> saves a note (for this project; /memory user <text>: all projects here)",
 			handler: async (args, ctx) => {
 				const cwd = ctx.cwd ?? process.cwd();
 				let text = String(args ?? "").trim();
-				if (/^tidy$/i.test(text)) return cfg.memoryTidy ? cfg.memoryTidy(ctx) : tell(ctx, "/memory tidy needs a Ferry server");
-				if (/^distill$/i.test(text)) return cfg.memoryDistill ? cfg.memoryDistill(ctx) : tell(ctx, "/memory distill needs a Ferry server");
-				if (!text) {
-					const g = await refreshGlobal(cfg, true);
-					return tell(ctx, describeMemory(cwd) + (g.enabled ? `\n\nGlobal memory (on the Ferry server, all your computers; /memory global <text> saves one):\n${g.index || "  (empty)"}` : ""), "info");
-				}
+				if (!text) return tell(ctx, describeMemory(cwd), "info");
 				let scope = "project";
-				if (/^(user|global)\s+/i.test(text)) {
-					scope = /^global/i.test(text) ? "global" : "user";
-					text = text.replace(/^\S+\s+/, "");
+				if (/^user\s+/i.test(text)) {
+					scope = "user";
+					text = text.replace(/^user\s+/i, "");
 				}
 				const name = slug(text.split(/\s+/).slice(0, 6).join("-")) || `note-${Date.now()}`;
 				const params = { action: "save", scope, name, description: text.slice(0, 120), content: text, replace: true };
 				try {
-					const r = scope === "global" ? await runGlobal(cfg, params) : runMemory(params, cwd);
+					const r = runMemory(params, cwd);
 					tell(ctx, r.content[0].text, "info");
 				} catch (e) {
 					tell(ctx, e.message, "info");
@@ -392,4 +292,4 @@ export function createMemory(cfg) {
 	};
 }
 
-export { runMemory, runMemory as _runMemory, runGlobal as _runGlobal };
+export { runMemory, runMemory as _runMemory };

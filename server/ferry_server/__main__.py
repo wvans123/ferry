@@ -59,7 +59,6 @@ def banner(cfg: Config, mode: str) -> None:
         out.append(f"  requests to the model are kept under {cfg.max_upstream_bytes:,} bytes")
     if cfg.home:
         out.append(f"  models: {cfg.models_file} (edit and save; applies to the next request)")
-        out.append(f"  rules: {cfg.rules_dir}")
         out.append("  a Ferry client on this computer connects automatically; just run: ferry")
     print("\n".join(out), flush=True)
 

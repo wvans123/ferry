@@ -224,6 +224,22 @@ def decide_agent(msgs):
                      and not text_of(m).startswith("Attached image(s) from tool result")], default=0)  # OpenAI style: a tool's picture rides in a user message
     tools = [m for m in msgs[last_user:] if m.get("role") == "tool"]  # this request's tool results
     first = text_of(msgs[last_user]) if msgs else ""  # the latest user message picks the scenario
+    if "WORKFLOWTEST" in first:
+        if not tools:
+            script = (
+                'phase("FanOut")\n'
+                'schema = {"type": "object", "required": ["item", "ok"], '
+                '"properties": {"item": {"type": "string"}, "ok": {"type": "boolean"}}}\n'
+                'rows = await parallel(["alpha", "beta"], lambda x: agent(f"WFSUB: {x}", schema=schema, role=f"Check {x}"))\n'
+                'log("RESULTS=" + ",".join(f"{r[\'item\']}:{r[\'ok\']}" for r in rows))\n'
+            )
+            return ("tool", "run_workflow", {"description": "selftest fan-out", "script": script})
+        return ("text", "WF_DONE " + text_of(tools[-1])[:300])
+    if first.startswith("WFSUB:"):
+        item = first.split(":", 1)[1].strip()
+        if not tools:
+            return ("tool", "finish", {"result": {"item": item, "ok": True}})
+        return ("text", "finished")
     wakes = [i for i, m in enumerate(msgs) if m.get("role") == "user"
              and ("Paperclip Wake Payload" in text_of(m) or "Paperclip Resume Delta" in text_of(m))]
     if wakes and "TEAMTEST" in text_of(msgs[wakes[-1]]):  # a Paperclip team: a lead hands work to a researcher
@@ -306,13 +322,6 @@ def decide_agent(msgs):
             return ("tool", "ask_user", {"questions": [{"question": "Which format for the phone?", "options": [
                 {"label": "Word"}, {"label": "PPT"}], "recommended": ["PPT"]}]})
         return ("text", "PHONEANSWER: " + text_of(tools[-1])[:160].replace("\n", " | "))
-    if "GMEMTEST-SAVE" in first:  # global memory: kept on the Ferry server, for all of the user's computers
-        if not tools:
-            return ("tool", "memory", {"action": "save", "scope": "global", "name": "prefers-tea",
-                                       "description": "drinks tea, not coffee", "content": "The user prefers tea."})
-        return ("text", "GSAVED: " + text_of(tools[-1]))
-    if "GMEMTEST-RECALL" in first:
-        return ("text", "GINDEX HAS prefers-tea" if "[prefers-tea](prefers-tea.md)" in system else "NO GLOBAL MEMORY")
     if "MEMTEST-OVERWRITE" in first:  # save under a name that exists: first without, then with replace
         if len(tools) == 0:
             return ("tool", "memory", {"action": "save", "scope": "project", "name": "test-db", "content": "Use the real database. Port 5433."})

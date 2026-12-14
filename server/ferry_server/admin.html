@@ -212,11 +212,10 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
     <div class="brand-sub"><span class="dot" id="sDot"></span><span id="sText">连接中</span><span id="sVer" class="num"></span></div>
     <a href="#overview" data-page="overview">概览</a>
     <a href="#providers" data-page="providers">服务商和模型</a>
-    <a href="#prompts" data-page="prompts">提示词</a>
     <a href="#skills" data-page="skills">Skills</a>
     <a href="#calls" data-page="calls">调用记录</a>
     <a href="#usage" data-page="usage">用量和费用</a>
-    <a href="#devices" data-page="devices">设备和记忆</a>
+    <a href="#devices" data-page="devices">设备</a>
     <a href="#settings" data-page="settings">设置</a>
     <div class="grow"></div>
     <button class="btn danger stop" id="stop">停止服务端</button>
@@ -336,49 +335,6 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
       </div>
     </section>
 
-    <!-- prompts -->
-    <section data-view="prompts" hidden>
-      <h1>提示词</h1>
-      <p class="lead">模型每次收到的系统提示由几层拼起来。工作电脑上的 agent 自带的那层（包括工具说明）不在这里改，下面这些会接在它后面。</p>
-      <div class="card">
-        <h2>拼接顺序</h2>
-        <div class="layers">
-          <div class="layer fixed"><span class="n">1</span><div><b>agent 自带的系统提示</b><div class="muted">来自工作电脑上的 ferry，包括可用的工具和用法，以及项目里的 AGENTS.md</div></div></div>
-          <div class="layer"><span class="n">2</span><div><b>全局提示词</b><div class="muted">每次请求都会加上</div></div></div>
-          <div class="layer"><span class="n">3</span><div><b>项目提示词</b><div class="muted">只在对应项目里加上；项目名就是工作电脑上运行 ferry 的文件夹名</div></div></div>
-          <div class="layer"><span class="n">4</span><div><b>写摘要时的要求</b><div class="muted">只在上下文太长、需要压缩成摘要时加上</div></div></div>
-        </div>
-      </div>
-      <div class="card">
-        <h2>全局提示词</h2>
-        <p class="hint">比如：回复用中文；改代码前先读文件；不要动测试数据。保存后下一次请求就生效。</p>
-        <textarea id="pGlobal" rows="7"></textarea>
-        <div class="row" style="margin-top:10px"><button class="btn primary" data-psave="_global" data-src="pGlobal">保存</button><span class="msg" id="msg_global"></span></div>
-      </div>
-      <div class="card">
-        <h2>项目提示词</h2>
-        <p class="hint">工作电脑上用过的项目会自动列出来，也可以先填一个项目名。</p>
-        <div class="grid2">
-          <div><label class="f" for="pProject">项目</label><select id="pProject"></select></div>
-          <div><label class="f" for="pNewProject">或者新填一个项目名</label><input type="text" id="pNewProject" placeholder="文件夹名，比如 my-app"></div>
-        </div>
-        <textarea id="pProjectText" rows="6" style="margin-top:12px" placeholder="比如：这是 Vue 3 项目，用 pnpm；接口文档在 docs/api.md"></textarea>
-        <div class="row" style="margin-top:10px"><button class="btn primary" id="saveProject">保存</button><span class="msg" id="msgProject"></span></div>
-      </div>
-      <div class="card">
-        <h2>写摘要时的要求</h2>
-        <p class="hint">对话太长时 agent 会把前面的内容压缩成摘要。可以要求摘要保留什么，比如"保留所有文件路径和报错原文，用中文写"。</p>
-        <textarea id="pSummary" rows="4"></textarea>
-        <div class="row" style="margin-top:10px"><button class="btn primary" data-psave="_summary" data-src="pSummary">保存</button><span class="msg" id="msg_summary"></span></div>
-      </div>
-      <div class="card">
-        <h2>检查一下：模型实际收到的系统提示</h2>
-        <p class="hint" id="pvHint"></p>
-        <div id="pvText" hidden></div>
-      </div>
-    </section>
-
-
     <!-- calls -->
     <section data-view="usage" hidden>
       <h1>用量和费用</h1>
@@ -411,8 +367,8 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
 
     <!-- devices, global memory -->
     <section data-view="devices" hidden>
-      <h1>设备和记忆</h1>
-      <p class="lead">每台电脑一个令牌；所有电脑共用一份全局记忆。</p>
+      <h1>设备</h1>
+      <p class="lead">每台电脑一个令牌；记忆全部保存在各自电脑本地。</p>
       <div class="card">
         <h2>设备</h2>
         <p class="hint">给每台要登录的电脑单独加一个设备，各用各的令牌。某台电脑丢了或不用了，只作废它一个，别的不受影响。主令牌在"设置 → 令牌"里换。</p>
@@ -422,12 +378,6 @@ details.full summary { cursor: pointer; color: var(--muted); font-size: 14px; ma
           <label class="f">在这台新电脑的 cmd 里执行（令牌只显示这一次，关掉就看不到了）</label>
           <div class="copybox"><code id="devLogin"></code><button class="btn" id="devCopy">复制</button></div>
         </div>
-      </div>
-      <div class="card">
-        <h2>全局记忆</h2>
-        <p class="hint">打开后，agent 多了一种记忆"global"，存在这台服务端上，所有电脑共用：适合放你的偏好、习惯、常用术语。每台电脑自己的记忆（项目记忆、本机的用户记忆）照旧留在那台电脑上。agent 被要求不把工作内容写进全局记忆。</p>
-        <label class="switch"><input type="checkbox" id="memOn"> <b>打开全局记忆</b></label>
-        <div class="tablecard" style="margin:12px -4px 0"><table><thead><tr><th>记忆</th><th>说明</th><th>更新</th><th></th></tr></thead><tbody id="memRows"></tbody></table></div>
       </div>
     </section>
 
@@ -589,10 +539,7 @@ function result(a) { const error = a.upstream_error || a.error; return a.status 
 function purpose(p) { const side = { advise: "顾问", btw: "旁问", recap: "回顾" }[p]; if (side) return `<span class="tag lamp">${side}</span>`; return p === "summary" ? '<span class="tag lamp">写摘要</span>' : p === "subagent" ? '<span class="tag">子 agent</span>' : '<span class="tag">干活</span>'; }
 
 function systemView(text) {
-  const m = /<server-rules>([\s\S]*?)<\/server-rules>/.exec(text || "");
-  const added = m ? `<p class="muted" style="margin:0 0 6px;font-size:14px">服务端加上的部分：</p><div class="preview added">${esc(m[1].trim())}</div>`
-    : '<p class="muted" style="margin:0 0 6px;font-size:14px">这次请求里没有服务端加上的提示词。</p>';
-  return added + `<details class="full"><summary>展开完整的系统提示（${(text || "").length.toLocaleString()} 个字符，大部分是 agent 自带的）</summary><div class="preview">${esc(text)}</div></details>`;
+  return `<details class="full" open><summary>系统提示（${(text || "").length.toLocaleString()} 个字符，原样来自客户端）</summary><div class="preview">${esc(text)}</div></details>`;
 }
 
 /* ---------- navigation ---------- */
@@ -601,7 +548,7 @@ function show(name) {
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   for (const s of document.querySelectorAll("[data-view]")) s.hidden = s.dataset.view !== name;
   for (const a of document.querySelectorAll(".side a")) a.toggleAttribute("aria-current", a.dataset.page === name), a.dataset.page === name && a.setAttribute("aria-current", "page");
-  ({ overview: loadOverview, providers: loadProviders, prompts: loadPrompts, skills: () => rsHandle(loadResources)(), calls: loadCalls, usage: loadUsage, devices: loadDevices, settings: loadSettings })[name]?.();
+  ({ overview: loadOverview, providers: loadProviders, skills: () => rsHandle(loadResources)(), calls: loadCalls, usage: loadUsage, devices: loadDevices, settings: loadSettings })[name]?.();
 }
 addEventListener("hashchange", () => show(location.hash.slice(1) || "overview"));
 
@@ -1011,36 +958,6 @@ $("rsDelete").onclick = rsHandle(async () => {
   await rsCommit({ delete: [RS.resource.path] });
 });
 
-/* ---------- prompts ---------- */
-let PR = null;
-async function loadPrompts() {
-  PR = await api("prompts");
-  $("pGlobal").value = PR.global; $("pSummary").value = PR.summary;
-  $("pProject").innerHTML = PR.projects.length ? PR.projects.map((p) => `<option>${esc(p.name)}</option>`).join("") : '<option value="">（还没有用过的项目）</option>';
-  $("pProjectText").value = PR.projects[0]?.text || "";
-  await loadStatus();
-  const c = (await api("calls?limit=50")).calls.find((x) => x.has_details);
-  if (!S.record_details) { $("pvHint").innerHTML = '打开"设置 → 详细记录"后，这里会显示最近一次请求里模型实际收到的系统提示，可以确认上面的提示词有没有加进去。'; $("pvText").hidden = true; }
-  else if (!c) { $("pvHint").textContent = "详细记录已打开。工作电脑下一次对话后，这里会显示模型实际收到的系统提示。"; $("pvText").hidden = true; }
-  else {
-    const d = await api("calls/" + c.id);
-    $("pvHint").textContent = `最近一次：${when(d.ts)}，项目 ${d.project || "未知"}，模型 ${d.model}。`;
-    $("pvText").innerHTML = systemView(d.system);
-    $("pvText").hidden = false;
-  }
-}
-$("pProject").onchange = () => { $("pNewProject").value = ""; $("pProjectText").value = PR.projects.find((p) => p.name === $("pProject").value)?.text || ""; };
-for (const b of document.querySelectorAll("[data-psave]")) b.onclick = async () => {
-  const n = b.dataset.psave, id = n === "_global" ? "msg_global" : "msg_summary";
-  try { await api("prompts/" + n, "PUT", { text: $(b.dataset.src).value }); say(id, "已保存，下一次请求生效"); } catch (e) { say(id, e.message, false); }
-};
-$("saveProject").onclick = async () => {
-  const name = $("pNewProject").value.trim() || $("pProject").value;
-  if (!name) return say("msgProject", "先选一个项目，或者填一个项目名", false);
-  try { await api("prompts/" + encodeURIComponent(name), "PUT", { text: $("pProjectText").value }); say("msgProject", `已保存 ${name} 的提示词`); $("pNewProject").value = ""; await loadPrompts(); $("pProject").value = name; $("pProject").onchange(); }
-  catch (e) { say("msgProject", e.message, false); }
-};
-
 /* ---------- calls ---------- */
 let CALLS = [];
 /* ---------- usage ---------- */
@@ -1101,7 +1018,7 @@ async function openCall(a) {
   $("callBody").innerHTML = html; $("callDlg").showModal();
 }
 
-/* ---------- devices, global memory ---------- */
+/* ---------- devices ---------- */
 function seen(ts) { if (!ts) return '<span class="muted">还没连过</span>'; const s = Date.now() / 1000 - ts; return s < 120 ? '<span class="tag good">在线</span>' : when(ts); }
 async function loadDevices() {
   await loadStatus(); if (!S) return;
@@ -1109,11 +1026,6 @@ async function loadDevices() {
   $("devRows").innerHTML = d.devices.map((x) => `<tr><td>${esc(x.name)}${x.main ? ' <span class="muted" style="font-size:13px">（' + (d.users.length > 1 ? esc(x.user) + " 的" : "") + "配置里的令牌）</span>" : ""}</td>
     <td>${seen(x.last_seen)}</td><td class="mono">${esc(x.last_ip || "")}</td>
     <td class="r">${x.main ? "" : `<button class="btn small danger" data-dev="${esc(x.id)}" data-name="${esc(x.name)}">作废</button>`}</td></tr>`).join("");
-  const m = await api("memory");
-  $("memOn").checked = m.enabled;
-  $("memRows").innerHTML = m.items.map((x) => `<tr><td class="mono">${esc(x.name)}</td><td>${esc(x.description)}</td><td class="num">${when(x.updated)}</td>
-    <td class="r"><button class="btn small" data-mem="${esc(x.user)}/${esc(x.name)}">删除</button></td></tr>`).join("")
-    || `<tr><td colspan="4" class="empty">${m.enabled ? "还没有全局记忆。让 agent 记住什么时，它会自己决定放哪。" : "全局记忆没打开。"}</td></tr>`;
 }
 $("devAdd").onclick = async () => {
   try {
@@ -1127,13 +1039,6 @@ $("devRows").onclick = async (e) => {
   const b = e.target.closest("button[data-dev]"); if (!b) return;
   if (!confirm(`作废"${b.dataset.name}"的令牌？那台电脑会马上连不上，要用的话得重新添加。`)) return;
   try { await api("devices/" + b.dataset.dev, "DELETE"); toast("已作废"); loadDevices(); } catch (err) { toast(err.message); }
-};
-$("memOn").onchange = async () => { try { S = await api("remote", "PUT", { shared_memory: $("memOn").checked }); toast($("memOn").checked ? "已打开全局记忆" : "已关闭全局记忆（已有的记忆保留着）"); loadDevices(); } catch (e) { toast(e.message); } };
-$("memRows").onclick = async (e) => {
-  const b = e.target.closest("button[data-mem]"); if (!b) return;
-  if (!confirm("删除这条全局记忆？")) return;
-  const [u, n] = b.dataset.mem.split("/");
-  try { await api(`memory/${encodeURIComponent(u)}/${encodeURIComponent(n)}`, "DELETE"); loadDevices(); } catch (err) { toast(err.message); }
 };
 
 /* ---------- settings ---------- */

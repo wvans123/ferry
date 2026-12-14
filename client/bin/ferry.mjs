@@ -355,19 +355,14 @@ function modelHint(err, cfg) {
 	return "see the error above";
 }
 
-/** Arguments as pi should see them: "--model ferry/x" written for 0.31 or older (e.g. a Paperclip member) names x under
- * the provider it is shown under now, and under Paperclip, Ferry's tools kept. (--list-models shows only Ferry's
- * models: trim.mjs filters pi's list.) */
-function piArgs(args, env = process.env, cached = readModelsCache() ?? []) {
+/** Arguments as pi should see them: "--model ferry/x" written for 0.31 or older names x under
+ * the provider it is shown under now. (--list-models shows only Ferry's models: trim.mjs filters pi's list.) */
+function piArgs(args, cached = readModelsCache() ?? []) {
 	const out = [...args];
 	const mi = out.findIndex((a) => a === "--model" || a === "-m");
 	const id = mi >= 0 && /^ferry\//.test(out[mi + 1] ?? "") ? out[mi + 1].slice(6) : "";
 	const known = id && cached.find((m) => m?.id === id);
 	if (known) out[mi + 1] = `${providerOf(known)}/${id}`;
-	if (env.PAPERCLIP_RUN_ID) { // Paperclip's pi adapter allows only pi's seven tools; Ferry's guard decides instead
-		const t = out.findIndex((a) => a === "--tools" || a === "-t");
-		if (t >= 0) out.splice(t, 2);
-	}
 	return out;
 }
 
@@ -403,7 +398,6 @@ async function run(args) {
 	await (await import("../lib/footer.mjs")).installFooter(() => cfg.showModel !== false); // showModel = false: no model name in the footer
 	const { createSyncProvider } = await import("../lib/sync.mjs");
 	const { createGuard, createModes, _state: permState } = await import("../lib/guard.mjs");
-	const { createTeam } = await import("../lib/team.mjs");
 	const { createBrand } = await import("../lib/brand.mjs");
 	const { createMemory } = await import("../lib/memory.mjs");
 	const { createPrompt } = await import("../lib/prompt.mjs");
@@ -470,8 +464,6 @@ async function run(args) {
 				serverWindow: (id) => models.find((m) => m.id === id)?.contextWindow }), hidden: true },
 			{ name: "ferry-memory", factory: createMemory(cfg), hidden: true },
 			{ name: "ferry-resources", factory: (await import("../lib/resources.mjs")).createResources(cfg), hidden: true },
-			{ name: "ferry-memory-review", factory: (await import("../lib/memreview.mjs")).createMemoryReview(cfg), hidden: true },
-			{ name: "ferry-distill", factory: (await import("../lib/distill.mjs")).createDistill(cfg), hidden: true },
 			{ name: "ferry-todo", factory: createTodo(), hidden: true },
 			{ name: "ferry-compact", factory: (await import("../lib/compact.mjs")).createCompact(cfg, { todoText }), hidden: true },
 			{ name: "ferry-ask", factory: (await import("../lib/ask.mjs")).createAsk(cfg), hidden: true },
@@ -488,9 +480,12 @@ async function run(args) {
 			{ name: "ferry-project-mcp", factory: createProjectMcp(), hidden: true },
 			{ name: "ferry-subagents", factory: createSubagents(cfg, {
 				makeSync: () => createSyncProvider(cfg, models, { purpose: "subagent" }) }), hidden: true },
+			{ name: "ferry-workflow", factory: (await import("../lib/workflow.mjs")).createWorkflow(cfg), hidden: true },
+			{ name: "ferry-swarm", factory: (await import("../lib/swarm.mjs")).createSwarm(cfg), hidden: true },
+			{ name: "ferry-boost", factory: (await import("../lib/boost.mjs")).createBoost(cfg), hidden: true },
+			{ name: "ferry-teamwork", factory: (await import("../lib/teamwork.mjs")).createTeamwork(cfg), hidden: true },
 			{ name: "ferry-brand", factory: createBrand(cfg, VERSION, newerRelease(cfg)), hidden: true },
 			{ name: "ferry-title", factory: createTitle(permState), hidden: true },
-			{ name: "ferry-team", factory: createTeam(), hidden: true },
 			{ name: "ferry-side", factory: (await import("../lib/side.mjs")).createSide(cfg), hidden: true },
 			{ name: "ferry-heartbeat", factory: (await import("../lib/heartbeat.mjs")).createHeartbeat(cfg), hidden: true },
 			{ name: "ferry-console", factory: (await import("../lib/console.mjs")).createConsole(cfg, { todoText }), hidden: true },
@@ -645,7 +640,6 @@ else if (cmd === "pkg") { // pi packages: ferry pkg install npm:<name> | list | 
 	}
 }
 else if (cmd === "mcp") await mcp(rest);
-else if (cmd === "team") await (await import("../lib/teamcli.mjs")).teamCli(rest, { ferry: fileURLToPath(import.meta.url) }).then(exit);
 else if (cmd === "browser" && rest[0] === "login") {
 	const { browserLogin } = await import("../lib/browser.mjs");
 	console.log("A browser window is open (the agent's own browser and profile). Sign in there; this waits until you have,\n" +
@@ -697,7 +691,6 @@ else if (cmd === "help" || cmd === "--help" || cmd === "-h") {
   ferry config                      show the client settings (memory, subagents, approvals, blocked paths...)
   ferry config set <key> <value>    change one, e.g. ferry config set memory false
   ferry mcp list | import | add     MCP servers: see them, copy them from Claude Desktop / Cursor / Claude Code
-  ferry team add <name> ...         add a Ferry agent to a Paperclip team (ferry team for details)
   ferry pkg install npm:<package>   add a pi package (extensions, skills, commands); ferry pkg list | remove
   ferry update [file.zip]           install the latest release from GitHub (or a zip you downloaded)
   ferry install [--client-only]     install from an unpacked Ferry folder (--client-only: no local server)

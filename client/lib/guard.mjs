@@ -17,9 +17,6 @@ const MADE = "ferry-made"; // saved with the conversation: when it started and w
 export function initialMode(cfg) {
 	if (process.env.FERRY_AUTO_APPROVE === "1") return "bypass";
 	if (MODES.includes(process.env.FERRY_PERMISSION_MODE)) return process.env.FERRY_PERMISSION_MODE;
-	// run by Paperclip, nobody at a terminal to ask: file changes in the project go ahead; what would need asking is
-	// refused with a reason (the member says so in its task)
-	if (process.env.PAPERCLIP_RUN_ID && !["acceptEdits", "bypass"].includes(cfg.permissionMode)) return "acceptEdits";
 	return MODES.includes(cfg.permissionMode) ? cfg.permissionMode : "default";
 }
 

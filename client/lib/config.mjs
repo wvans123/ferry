@@ -90,13 +90,13 @@ export const DEFAULTS = {
 	headers: {},
 	// Agent features (see `ferry config`)
 	memory: true, // remember things across conversations, stored in <FERRY_HOME>/memory
-	memoryReview: true, // when a conversation starts, the server proposes memories from the previous one; you confirm each
 	subagents: true, // the task tool: hand searches and side tasks to a subagent with a fresh context
 	bigOutputBytes: 8192, // longer command/search output is saved to a file; the model sees start, end and path. 0 = off
 	web: "client", // web_fetch / web_search on this computer's network; "off" = no web tools
 	goalBudget: "0", // token budget for /goal, e.g. "2m"; "0" = none (the turn limit still applies)
 	goalMaxTurns: 100, // /goal stops after this many turns and reports progress
 	goalReview: true, // an "achieved" /goal report is checked by an independent review subagent that has seen none of the work
+	boostMaxRounds: 4, // max adversarial falsification rounds in /boost before pausing with open counterexamples
 	updateCheck: true, // once a day, tell you when a newer Ferry is on GitHub
 	notify: true, // a beep / Windows notification when a request took longer than notifyAfterSeconds
 	notifyAfterSeconds: 30,
@@ -144,7 +144,6 @@ export const SETTINGS = {
 	thinking: ["string", "how long Claude and GPT think before answering: more is better on hard work, but slower and costs more",
 		["low", "medium  (default)", "high", "xhigh"]],
 	memory: ["boolean", "remember things across conversations (Markdown files on this computer; /memory shows them)"],
-	memoryReview: ["boolean", "when a conversation starts, the server's summary model reads the previous one and proposes up to three memories; nothing is saved unless you pick Save"],
 	web: ["string", "web_fetch and web_search, on this computer's network (the company proxy and gateway rules apply)",
 		["client  on", "off"]],
 	blockedSites: ["list", "sites the agent may never open with web_fetch, subdomains included (e.g. your mail, chat and cloud drive)"],
@@ -174,7 +173,8 @@ export const ADVANCED_SETTINGS = {
 	chunkBytes: ["number", "largest conversation upload body, in bytes (default 128 KiB, 8 KiB to 512 KiB; larger content goes up in parts; gets smaller when the network stops a request)"],
 	trimOldOutputs: ["string", "once the context is this big (e.g. 80k), old long tool outputs and old long write / command texts are left out, a batch at a time; 0 = never"],
 	batchNudge: ["number", "after this many replies in a row with one small look-up each, the agent is reminded to ask for several at once (0 = never)"],
-	maxParallel: ["number", "how many subagents may run at the same time (task, task_batch); the rest wait"],
+	maxParallel: ["number", "how many subagents may run at the same time (task, task_batch, run_workflow, /swarm); the rest wait"],
+	boostMaxRounds: ["number", "most adversarial falsification rounds /boost runs before stopping with open counterexamples"],
 	advisor: ["boolean", "let the agent ask a stronger model for a review (advisor tool, costs one model call each time); only when the server has an advisor model"],
 	recap: ["boolean", "after a long request, put a one-sentence recap of the work (made by the server) in the phone notification and the status line; off: a plain \"Done\""],
 	wakeOnJobEnd: ["boolean", "when a background subagent or command ends, the agent takes the result up at once, even if it had finished (false: it hears with your next message)"],
