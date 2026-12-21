@@ -317,7 +317,7 @@ async def answer_or_keepalive(request: Request, kind: str, stream: bool, work, o
     task = asyncio.create_task(work)
     try:
         start = time.time()
-        while not task.done() and time.time() - start < KEEPALIVE_S:
+        while not task.done() and (not stream or time.time() - start < KEEPALIVE_S):
             await asyncio.wait({task}, timeout=min(1.0, KEEPALIVE_S))
             if not task.done() and await request.is_disconnected():
                 task.cancel()
@@ -341,7 +341,11 @@ async def answer_or_keepalive(request: Request, kind: str, stream: bool, work, o
             try:
                 res = task.result()
             except Exception as e:  # noqa: BLE001 - reported to the client
-                yield sse_error(kind, 502, json.dumps({"error": {"message": f"Ferry server error: {type(e).__name__}: {e}"}}).encode())
+                msg = f"Ferry server error: {type(e).__name__}: {e}"
+                if kind == "json":
+                    yield ("event: error\ndata: " + json.dumps({"error": msg}, ensure_ascii=False) + "\n\n").encode("utf-8")
+                else:
+                    yield sse_error(kind, 502, json.dumps({"error": {"message": msg}}).encode())
                 return
             if isinstance(res, StreamingResponse):
                 try:
@@ -351,6 +355,9 @@ async def answer_or_keepalive(request: Request, kind: str, stream: bool, work, o
                     await res.body_iterator.aclose()
                     if res.background:
                         await res.background()
+            elif kind == "json":
+                ev = "done" if res.status_code < 400 else "error"
+                yield f"event: {ev}\ndata: ".encode("utf-8") + bytes(res.body) + b"\n\n"
             else:
                 yield sse_error(kind, res.status_code, bytes(res.body))
         finally:
@@ -367,7 +374,7 @@ async def answer_or_keepalive(request: Request, kind: str, stream: bool, work, o
                 if not task.done():
                     task.cancel()
 
-    return Kept(gen(), media_type="text/event-stream", headers={"x-accel-buffering": "no"})
+    return Kept(gen(), media_type="text/event-stream", headers={"x-accel-buffering": "no", "cache-control": "no-cache"})
 
 
 def create_app(cfg: Config) -> FastAPI:
@@ -681,23 +688,39 @@ def create_app(cfg: Config) -> FastAPI:
     async def image(request: Request):
         """The agent's image_create tool: a picture from a description, by the model routing.image names."""
         from .images import create_image
-        if not cfg.image_model:
+        reload()
+        if not cfg.image_model or cfg.image_model not in cfg.models:
             return JSONResponse({"error": "no image model: choose one on the admin page (生成图片用)"}, status_code=400)
         b = json.loads(await request.body() or b"{}")
         m = cfg.models[cfg.image_model]
+        wants_sse = "text/event-stream" in request.headers.get("accept", "").lower()
         t = time.time()
-        try:
-            out = await create_image(client, m, str(b.get("prompt") or ""), str(b.get("size") or "auto"),
-                                     [str(x) for x in (b.get("images") or [])][:4])
-        except httpx.HTTPStatusError as e:
-            write(audit_log, event="image", user=request.state.user, model=m.id, status=e.response.status_code)
-            return JSONResponse({"error": f"{m.id}: HTTP {e.response.status_code} {e.response.text[:300]}"}, status_code=502)
-        except (httpx.HTTPError, ValueError) as e:
-            write(audit_log, event="image", user=request.state.user, model=m.id, status=502)
-            return JSONResponse({"error": f"{m.id}: {type(e).__name__}: {e}"[:400]}, status_code=502)
-        write(audit_log, event="image", user=request.state.user, model=m.id, status=200, ms=int((time.time() - t) * 1000),
-              images=len(out["images"]))
-        return out
+
+        async def work() -> Response:
+            try:
+                out = await create_image(client, m, str(b.get("prompt") or ""), str(b.get("size") or "auto"),
+                                         [str(x) for x in (b.get("images") or [])][:4])
+            except asyncio.CancelledError:
+                write(audit_log, event="image", user=request.state.user, model=m.id, status=499,
+                      ms=int((time.time() - t) * 1000))
+                raise
+            except httpx.HTTPStatusError as e:
+                write(audit_log, event="image", user=request.state.user, model=m.id, status=e.response.status_code,
+                      ms=int((time.time() - t) * 1000))
+                return JSONResponse({"error": f"{m.id}: HTTP {e.response.status_code} {e.response.text[:300]}"}, status_code=502)
+            except (httpx.HTTPError, ValueError) as e:
+                write(audit_log, event="image", user=request.state.user, model=m.id, status=502,
+                      ms=int((time.time() - t) * 1000))
+                return JSONResponse({"error": f"{m.id}: {type(e).__name__}: {e}"[:400]}, status_code=502)
+            write(audit_log, event="image", user=request.state.user, model=m.id, status=200,
+                  ms=int((time.time() - t) * 1000), images=len(out["images"]))
+            return JSONResponse(out)
+
+        return await answer_or_keepalive(
+            request, "json", wants_sse, work(),
+            lambda: write(audit_log, event="stream_committed", user=request.state.user, model=m.id,
+                          purpose="image", ms=int((time.time() - t) * 1000)),
+        )
 
     class Ticket:
         """One running model call of a user; released exactly once."""

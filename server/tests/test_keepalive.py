@@ -558,3 +558,104 @@ def test_a_client_that_leaves_mid_stream_closes_the_upstream_and_is_logged(tmp_p
     assert Silent.closed
     rows = audit_rows(cfg)
     assert rows and rows[-1]["status"] == 499 and rows[-1]["error"] == "client disconnected"
+
+
+# ---- /v1/ferry/image keep-alive (prevents Cloudflare 524 on slow image models)
+
+IMAGE_OK = lambda: httpx.Response(200, json={"data": [{"b64_json": "iVBORw0KGgo=", "revised_prompt": "plum"}]})
+
+
+def ask_image(app, token, headers=None):
+    async def go():
+        async with REAL(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            return await c.post("/v1/ferry/image", headers={"Authorization": f"Bearer {token}", **(headers or {})},
+                                json={"prompt": "red plum blossoms", "size": "1536x1024", "images": []})
+
+    return asyncio.run(go())
+
+
+def all_audit_rows(cfg):
+    path = cfg.data_dir / "audit.jsonl"
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+
+def test_image_fast_response_stays_plain_json(tmp_path, monkeypatch):
+    cfg, app = make(tmp_path, monkeypatch, lambda req: IMAGE_OK())
+    cfg.image_model = "other"
+    cfg.models["other"].model = "gpt-image-2.6-test"
+    r = ask_image(app, (tmp_path / "token").read_text().strip(), {"Accept": "text/event-stream, application/json"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert body["model"] == "other" and body["images"][0]["b64"] == "iVBORw0KGgo="
+
+
+def test_image_slow_response_sends_keepalive_comments_then_done_event(tmp_path, monkeypatch):
+    cfg, app = make(tmp_path, monkeypatch, slow(0.45, IMAGE_OK))
+    cfg.image_model = "other"
+    cfg.models["other"].model = "gpt-image-2.6-test"
+    r = ask_image(app, (tmp_path / "token").read_text().strip(), {"Accept": "text/event-stream, application/json"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    assert r.text.count(": ferry waiting") >= 3
+    (ev, data), = events(r.text)
+    payload = json.loads(data)
+    assert ev == "done" and payload["model"] == "other" and payload["images"][0]["b64"] == "iVBORw0KGgo="
+    rows = all_audit_rows(cfg)
+    assert any(x.get("event") == "stream_committed" and x.get("purpose") == "image" for x in rows)
+    assert any(x.get("event") == "image" and x.get("status") == 200 and x.get("images") == 1 for x in rows)
+
+
+def test_image_slow_error_sends_sse_error_event(tmp_path, monkeypatch):
+    cfg, app = make(tmp_path, monkeypatch, slow(0.3, lambda: httpx.Response(500, text="upstream boom")))
+    cfg.image_model = "other"
+    cfg.models["other"].model = "gpt-image-2.6-test"
+    r = ask_image(app, (tmp_path / "token").read_text().strip(), {"Accept": "text/event-stream, application/json"})
+    assert r.status_code == 200 and ": ferry waiting" in r.text
+    (ev, data), = events(r.text)
+    assert ev == "error" and "HTTP 500" in json.loads(data)["error"]
+    img_rows = [x for x in all_audit_rows(cfg) if x.get("event") == "image"]
+    assert img_rows and img_rows[-1]["status"] == 500
+
+
+def test_image_without_sse_accept_stays_json_for_old_clients(tmp_path, monkeypatch):
+    cfg, app = make(tmp_path, monkeypatch, slow(0.25, IMAGE_OK))
+    cfg.image_model = "other"
+    cfg.models["other"].model = "gpt-image-2.6-test"
+    r = ask_image(app, (tmp_path / "token").read_text().strip())
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    assert r.json()["images"][0]["b64"] == "iVBORw0KGgo="
+
+
+def test_image_client_disconnect_cancels_upstream_and_logs_499(tmp_path, monkeypatch):
+    state = {"started": False, "cancelled": False}
+
+    async def hanging(req):
+        state["started"] = True
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+        return IMAGE_OK()
+
+    cfg, app = make(tmp_path, monkeypatch, hanging)
+    cfg.image_model = "other"
+    cfg.models["other"].model = "gpt-image-2.6-test"
+    token = (tmp_path / "token").read_text().strip()
+
+    async def go():
+        async with REAL(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            t = asyncio.create_task(c.post(
+                "/v1/ferry/image",
+                headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream, application/json"},
+                json={"prompt": "slow", "size": "auto", "images": []},
+            ))
+            await until(lambda: state["started"])
+            await asyncio.sleep(0.25)  # past KEEPALIVE_S so SSE stream is active
+            t.cancel()
+            await asyncio.wait({t}, timeout=2)
+            await until(lambda: state["cancelled"])
+
+    asyncio.run(go())
+    assert state["cancelled"]
+    img_rows = [x for x in all_audit_rows(cfg) if x.get("event") == "image"]
+    assert img_rows and img_rows[-1]["status"] == 499
