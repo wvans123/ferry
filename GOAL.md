@@ -127,6 +127,8 @@
 
 ## 最近一次结果
 
+2026-12-22，v0.51.1：生图接口 `/v1/ferry/image` 增加 15 秒 SSE 心跳保活避免 Cloudflare 524，监听客户端断连自动取消上游生图并记录 499，向后兼容老客户端普通 JSON 响应，顺手修复 `update.test.mjs` 停服竞态（#94）。`main` 在 Linux 和 Windows 上全量单元测试与端到端自测全部通过。
+
 2026-12-14，v0.51.0：服务端改为纯上下文中转（移除 `<server-rules>`、`SUMMARY_NOTES`、管理页 Prompts、服务端全局记忆 `globalmem.py` 和 `memreview`/`distill`，保留协议适配、缓存标记、保活、重试与限流冷却），移除 Paperclip 外部团队模块，本机记忆保持精简 `user` / `project` 两层 Markdown 文件；新增内置多代理与工作流模块 `/run-workflow`（Python 异步脚本 + 本机 RPC、`finish` JSON Schema 校验、`trajectory()`、`call_tool()`）、`/swarm`（持久化留言板、`author/verifier/explorer/researcher` 角色分工、`verifier` 硬拦截写工具、`fork` 上下文继承、`git worktree` 隔离、配额检测、`/swarm inspect`、死锁检测）、`/boost`（独立对抗证伪闭环 + 回归棘轮）、`/teamwork`（前置访谈落盘 `BRIEF.md`/`MILESTONES.json` + 独立 Audit Gate）；精炼客户端系统提示词（#92）。`main` 在 Linux 和 Windows 上全量单元测试与端到端自测（到 F130）全部通过。
 
 2026-12-08，v0.50.7：`FerrySelectDialog` / `FerryMultiSelectDialog` 长选项自动多行换行与悬挂缩进（动态分配标题与选项行预算、鼠标多行点击映射，不再被 `…` 截断），`ui.input` 接入基于 `pi-tui` `Editor` 的多行自动换行输入框 `FerryInputDialog`（#91）；修复 `resources.test.mjs` 在 Windows 下用 `URL.pathname` 校验内置技能路径导致 `0.50.4`–`0.50.6` 未能自动发版的问题（本次一并包含 0.50.4–0.50.6 全部 `/sync` 增量分片、三方合并、进度弹窗、服务端删除同步与多选能力）。本地 `affected.py` 及全量客户端单测通过，由 GitHub Actions 在 Linux 和 Windows 上跑全量测试并自动打包发布。
