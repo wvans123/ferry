@@ -42,8 +42,7 @@ test("an older server still running is replaced by the new one", { timeout: 6000
 		if (req.url === "/admin/api/stop" && req.method === "POST") {
 			stopped = true;
 			res.end('{"ok":true}');
-			setTimeout(() => old.close(), 50);
-			old.closeAllConnections?.();
+			setTimeout(() => { old.close(); old.closeAllConnections?.(); }, 50);
 			return;
 		}
 		res.end(JSON.stringify({ ok: true, version: "0.1.0" }));
