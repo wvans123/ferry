@@ -10,6 +10,29 @@ import { serverHeaders } from "./config.mjs";
 const MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const REF_BYTES = 700 * 1024; // reference pictures together: the request must stay under the 1 MB upload rule
 
+export function parseImageSSE(text) {
+	let out = null;
+	for (const block of text.split(/\r?\n\r?\n/)) {
+		const data = [];
+		let event = "";
+		for (const line of block.split(/\r?\n/)) {
+			if (!line || line.startsWith(":")) continue;
+			if (line.startsWith("event:")) event = line.slice(6).trim();
+			else if (line.startsWith("data:")) data.push(line.slice(line.startsWith("data: ") ? 6 : 5));
+		}
+		if (!data.length) continue;
+		let payload;
+		try {
+			payload = JSON.parse(data.join("\n"));
+		} catch {
+			return { error: "incomplete stream" };
+		}
+		if (event === "error") return { error: payload?.error ?? "unknown error" };
+		out = payload;
+	}
+	return out;
+}
+
 export function createImage(cfg) {
 	return (pi) => {
 		if (!(cfg.features ?? []).includes("image")) return;
@@ -41,11 +64,16 @@ export function createImage(cfg) {
 				}
 				const res = await fetch(`${cfg.server}/v1/ferry/image`, {
 					method: "POST", signal: signal ?? AbortSignal.timeout(600000), redirect: "manual",
-					headers: serverHeaders(cfg, { "Content-Type": "application/json" }),
+					headers: serverHeaders(cfg, { "Content-Type": "application/json", Accept: "text/event-stream, application/json" }),
 					body: JSON.stringify({ prompt: p.prompt, size: p.size ?? "auto", images }),
 				});
-				const out = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
-				if (!res.ok || !out?.images?.length) throw new Error(`The picture was not made: ${out?.error ?? `HTTP ${res.status}`}`);
+				const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+				const isSSE = res.ok && ct.includes("text/event-stream");
+				const out = isSSE ? parseImageSSE(await res.text()) : ct.includes("json") ? await res.json() : null;
+				if (!res.ok || !out?.images?.length) {
+					const reason = out?.error ?? (isSSE ? "stream ended before the picture arrived" : `HTTP ${res.status}`);
+					throw new Error(`The picture was not made: ${reason}`);
+				}
 				const file = at(p.path.toLowerCase().endsWith(".png") ? p.path : `${p.path}.png`);
 				mkdirSync(dirname(file), { recursive: true });
 				const data = Buffer.from(out.images[0].b64, "base64");
